@@ -597,3 +597,161 @@ def test_probe_failure_logs_warning_with_cause(tmp_path: Path, monkeypatch):
     assert len(warnings) == 1
     assert "após 3 tentativa(s)" in warnings[0]
     assert "503" in warnings[0]
+
+
+def test_probe_use_range_false_omits_range_and_preserves_headers(tmp_path: Path):
+    seen: list[dict[str, str]] = []
+
+    def handler(request):
+        if request.method == "HEAD":
+            return httpx2.Response(405)
+        seen.append(dict(request.headers))
+        return httpx2.Response(
+            200,
+            headers={
+                "Content-Length": "42",
+                "ETag": '"abc-123"',
+                "Last-Modified": "Fri, 21 Aug 2026 13:58:59 GMT",
+            },
+        )
+
+    app = make_app(
+        client=HttpClient(attempts=1, transport=httpx2.MockTransport(handler)),
+        probe_use_range=False,
+    )
+    item = app.check_entry(ENTRY, tmp_path)
+    assert seen
+    assert "range" not in {k.lower() for k in seen[0]}
+    assert seen[0].get("accept-encoding") == "identity"
+    assert item.remote_etag == '"abc-123"'
+    assert item.remote_last_modified == "Fri, 21 Aug 2026 13:58:59 GMT"
+    assert item.remote_size == 42
+
+
+def test_check_datasets_reuses_probe_client_per_thread(tmp_path: Path, monkeypatch):
+    entered = 0
+    closed = 0
+
+    def handler(request):
+        return httpx2.Response(
+            200,
+            headers={
+                "Content-Length": "10",
+                "Last-Modified": "Mon, 01 Dec 2026 10:00:00 GMT",
+            },
+        )
+
+    app = make_app(
+        client=HttpClient(attempts=1, transport=httpx2.MockTransport(handler)),
+        probe_timeout=10.0,
+    )
+    orig_probe_client = app._probe_client
+
+    def tracked_probe_client():
+        c = orig_probe_client()
+        assert c is not None
+        orig_enter = c.__enter__
+        orig_close = c.close
+
+        def _enter():
+            nonlocal entered
+            entered += 1
+            return orig_enter()
+
+        def _close():
+            nonlocal closed
+            closed += 1
+            return orig_close()
+
+        c.__enter__ = _enter  # type: ignore[method-assign]
+        c.close = _close  # type: ignore[method-assign]
+        return c
+
+    monkeypatch.setattr(app, "_probe_client", tracked_probe_client)
+    entries = [
+        {**ENTRY, "id": f"exp-{i}", "url": f"https://example.test/{i}.csv"}
+        for i in range(6)
+    ]
+    plan = app.check_datasets(entries, tmp_path, workers=1)
+    assert len(plan.items) == 6
+    assert entered == 1
+    assert closed == 1
+
+
+def test_sync_from_plan_reuses_remote_last_modified(tmp_path: Path):
+    methods: list[str] = []
+
+    def handler(request):
+        methods.append(request.method)
+        if request.method == "HEAD":
+            return httpx2.Response(
+                200,
+                headers={
+                    "Content-Length": "3",
+                    "Last-Modified": "Sat, 28 Nov 2026 07:14:16 GMT",
+                },
+            )
+        return httpx2.Response(200, content=b"a,b")
+
+    app = make_app(
+        client=HttpClient(attempts=1, transport=httpx2.MockTransport(handler)),
+    )
+    plan = app.check_datasets([ENTRY], tmp_path, workers=1)
+    assert methods == ["HEAD"]
+    methods.clear()
+
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(plan.to_json(), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    res = runner.invoke(
+        _grouped(app.app),
+        ["fd", "sync", "--from-plan", str(plan_path), "--force", "-o", str(out_dir)],
+    )
+    assert res.exit_code == 0, res.output
+    # Apenas o HEAD interno de download_with_manifest (não o _safe_head_date extra) + GET
+    assert methods.count("HEAD") == 1
+    assert methods.count("GET") == 1
+
+
+def test_sync_from_plan_remote_only_ignora_last_modified_do_plano(tmp_path: Path):
+    import datetime as dt
+
+    from quantilica.core.sync import FreshnessPolicy
+
+    saved_dates: list[dt.date | None] = []
+
+    def handler(request):
+        if request.method == "HEAD":
+            return httpx2.Response(
+                200,
+                headers={
+                    "Content-Length": "3",
+                    "Last-Modified": "Sat, 28 Nov 2026 07:14:16 GMT",
+                },
+            )
+        return httpx2.Response(200, content=b"a,b")
+
+    def track_path(
+        output_dir: Path, entry: dict, last_modified: dt.date | None
+    ) -> Path:
+        saved_dates.append(last_modified)
+        return output_dir / f"{entry['id']}.csv"
+
+    app = make_app(
+        client=HttpClient(attempts=1, transport=httpx2.MockTransport(handler)),
+        freshness_policy=FreshnessPolicy.REMOTE_ONLY,
+        path_builder=track_path,
+    )
+    plan = app.check_datasets([ENTRY], tmp_path, workers=1)
+    assert plan.items[0].remote_last_modified is not None
+    saved_dates.clear()
+
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(plan.to_json(), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    res = runner.invoke(
+        _grouped(app.app),
+        ["fd", "sync", "--from-plan", str(plan_path), "--force", "-o", str(out_dir)],
+    )
+    assert res.exit_code == 0, res.output
+    assert saved_dates == [None]

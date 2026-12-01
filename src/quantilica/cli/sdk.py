@@ -775,6 +775,7 @@ class FetcherApp:
         probe_attempts: int | None = None,
         probe_retry_delay: float | None = None,
         probe_fail_fast_on_connect: bool = False,
+        probe_use_range: bool = True,
     ):
         if probe_timeout is not None and probe_timeout <= 0:
             raise ValueError("probe_timeout deve ser positivo")
@@ -802,12 +803,17 @@ class FetcherApp:
         self.probe_attempts = probe_attempts
         self.probe_retry_delay = probe_retry_delay
         self.probe_fail_fast_on_connect = probe_fail_fast_on_connect
+        self.probe_use_range = probe_use_range
         # Memória de host do ``check`` (``probe_fail_fast_on_connect``): ver
         # ``_registro_host``. Só vale dentro de um ``check_datasets``.
         self._hosts_check: dict[str, _HostCheck] = {}
         self._hosts_check_lock = threading.Lock()
         self._hosts_check_seq = 0
         self._em_check_datasets = False
+        self._check_thread_local: threading.local | None = None
+        self._check_clients: list[HttpClient] = []
+        self._check_clients_lock = threading.Lock()
+        self._plan_head_dates: dict[str, dt.date] | None = None
         self._clock: Callable[[], float] = time.monotonic
         self.all_group_keys = list(self.groups.keys())
         self.all_keys = self.all_group_keys + list(self.aliases.keys())
@@ -1510,9 +1516,61 @@ class FetcherApp:
                 _warn_core_sem_estado_compartilhado()
         return client
 
+    @staticmethod
+    def _clone_http_client(base: HttpClient) -> HttpClient:
+        """Cria um ``HttpClient`` por thread com a mesma config e estado de host."""
+        extra: dict[str, Any] = {
+            attr: getattr(base, attr)
+            for attr in ("max_resumes", "jitter", "http2")
+            if hasattr(base, attr)
+        }
+        client = HttpClient(
+            timeout=base.timeout,
+            headers=dict(base.headers),
+            follow_redirects=base.follow_redirects,
+            attempts=base.attempts,
+            retry_base_delay=base.retry_base_delay,
+            verify=base.verify,
+            transport=base.transport,
+            limits=base.limits,
+            emulate_browser=True,
+            **extra,
+        )
+        if base.host_policies:
+            share = getattr(client, "share_host_state", None)
+            if share is not None:
+                share(base)
+            else:  # quantilica-core anterior à política compartilhada
+                _warn_core_sem_estado_compartilhado()
+        return client
+
     @contextlib.contextmanager
     def _probe_scope(self) -> Iterator[Any]:
-        """Cliente aberto para um HEAD de frescor (o do app, se não há ``probe_*``)."""
+        """Cliente aberto para um HEAD de frescor (reutilizado por thread no ``check``)."""
+        if self._em_check_datasets and self._check_thread_local is not None:
+            cached = getattr(self._check_thread_local, "client", None)
+            if cached is not None:
+                if isinstance(cached, _ProbeHttpClient):
+                    cached.head_failed = False
+                    cached.connect_failure = None
+                yield cached
+                return
+            if isinstance(self.client, HttpClient):
+                created: HttpClient | None = None
+                if self._probe_declared():
+                    created = self._probe_client()
+                elif (
+                    "head" not in self.client.__dict__
+                    and "stream" not in self.client.__dict__
+                ):
+                    created = self._clone_http_client(self.client)
+                if created is not None:
+                    created.__enter__()
+                    self._check_thread_local.client = created
+                    with self._check_clients_lock:
+                        self._check_clients.append(created)
+                    yield created
+                    return
         probe = self._probe_client()
         if probe is None:
             yield self.client
@@ -1599,6 +1657,18 @@ class FetcherApp:
             f"fonte inacessível (sem conexão ou falha de TLS em {attempts} "
             f"tentativa(s) de {budget}): {url}: {cause!r}"
         )
+
+    def _is_remote_only(self) -> bool:
+        """``True`` quando ``freshness_policy`` é ``FreshnessPolicy.REMOTE_ONLY``."""
+        raw = getattr(self, "freshness_policy", None)
+        if not raw:
+            return False
+        try:
+            from quantilica.core.sync import FreshnessPolicy
+
+            return FreshnessPolicy(raw) == FreshnessPolicy.REMOTE_ONLY
+        except Exception:  # noqa: BLE001 - política inválida segue sem override
+            return False
 
     def _safe_head_date(self, url: str) -> dt.date | None:
         """Data do ``Last-Modified`` por HEAD, ou ``None`` se indisponível.
@@ -1761,7 +1831,15 @@ class FetcherApp:
 
         for url in urls_to_try:
             try:
-                last_modified = self._safe_head_date(url)
+                plan_dates = self._plan_head_dates
+                if (
+                    plan_dates is not None
+                    and url in plan_dates
+                    and not self._is_remote_only()
+                ):
+                    last_modified: dt.date | None = plan_dates[url]
+                else:
+                    last_modified = self._safe_head_date(url)
                 output = self.path_builder(output_dir, entry, last_modified)
 
                 # Use original ext for output filename but override if url has different one
@@ -1863,26 +1941,7 @@ class FetcherApp:
                 return base_client
             if not hasattr(thread_local, "client"):
                 # Reusa config do client canônico, mas com sessão persistente.
-                c = HttpClient(
-                    timeout=base_client.timeout,
-                    headers=dict(base_client.headers),
-                    follow_redirects=base_client.follow_redirects,
-                    attempts=base_client.attempts,
-                    retry_base_delay=base_client.retry_base_delay,
-                    verify=base_client.verify,
-                    transport=base_client.transport,
-                    limits=base_client.limits,
-                    emulate_browser=True,
-                )
-                if base_client.host_policies:
-                    # Política por host: o ritmo, a pausa do 429 e o teto de
-                    # simultâneas são do host, não da thread. Sem política o
-                    # worker segue independente, como sempre foi.
-                    share = getattr(c, "share_host_state", None)
-                    if share is not None:
-                        share(base_client)
-                    else:  # quantilica-core anterior à política compartilhada
-                        _warn_core_sem_estado_compartilhado()
+                c = self._clone_http_client(base_client)
                 c.__enter__()
                 thread_local.client = c
                 _worker_clients.append(c)
@@ -2131,6 +2190,11 @@ class FetcherApp:
         if not callable(maybe_stream):
             return None
         stream: Callable[..., Any] = maybe_stream  # callable() narrows to object
+        probe_headers = (
+            {"Range": "bytes=0-0", "Accept-Encoding": "identity"}
+            if self.probe_use_range
+            else {"Accept-Encoding": "identity"}
+        )
         for attempt in range(1, _PROBE_ATTEMPTS + 1):
             try:
                 with stream(
@@ -2138,7 +2202,7 @@ class FetcherApp:
                     url,
                     # identity: Content-Length/Content-Range devem refletir o
                     # tamanho real, não o comprimido.
-                    headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
+                    headers=probe_headers,
                 ) as response:
                     headers = response.headers
                     status = response.status_code
@@ -2268,6 +2332,8 @@ class FetcherApp:
         results: list[CheckPlanItem | None] = [None] * len(entries)
         self._reset_hosts_check()
         self._em_check_datasets = True
+        self._check_thread_local = threading.local()
+        self._check_clients = []
 
         def _worker(index: int, entry: dict[str, Any]) -> None:
             results[index] = self._check_entry_isolated(entry, output_dir)
@@ -2287,8 +2353,15 @@ class FetcherApp:
                     get_console().print("\n[yellow]Interrompido.[/yellow]")
                     raise typer.Exit(130) from None
         finally:
-            # A memória de host é de uma execução: nada vaza para a seguinte.
+            # A memória de host e o pool do check são de uma execução só.
             self._em_check_datasets = False
+            self._check_thread_local = None
+            with self._check_clients_lock:
+                to_close = list(self._check_clients)
+                self._check_clients.clear()
+            for client in to_close:
+                with contextlib.suppress(Exception):
+                    client.close()
             self._reset_hosts_check()
 
         generated = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
@@ -2414,6 +2487,7 @@ class FetcherApp:
         # ``skip-unavailable``/``listing-error``): entram nos erros do sync.
         listing_errors: list[tuple[str, str]] = []
 
+        plan_head_dates: dict[str, dt.date] | None = None
         if from_plan is not None:
             try:
                 plan = CheckPlan.from_json(from_plan.read_text(encoding="utf-8"))
@@ -2433,11 +2507,19 @@ class FetcherApp:
                 console.print(f"[red]Erro:[/red] {escape(message)}")
                 recorder.error = message
                 raise typer.Exit(1)
-            entries = [
-                self.entry_from_plan(dict(item.entry))
-                for item in plan.items
-                if item.action == "download"
-            ]
+            entries = []
+            plan_head_dates = {}
+            for item in plan.items:
+                if item.action != "download":
+                    continue
+                entries.append(self.entry_from_plan(dict(item.entry)))
+                parsed_lm = _parse_head_date(item.remote_last_modified)
+                if parsed_lm is not None:
+                    if item.url:
+                        plan_head_dates[item.url] = parsed_lm
+                    entry_url = str(item.entry.get("url") or "")
+                    if entry_url:
+                        plan_head_dates[entry_url] = parsed_lm
             listing_errors = plan_listing_errors(plan)
             console.print(
                 f"[dim]Plano {from_plan}: {len(entries)} entrada(s) "
@@ -2486,14 +2568,18 @@ class FetcherApp:
                 raise typer.Exit(1)
             return
 
-        if force:
-            downloaded, total, errors = self.download_datasets(
-                entries, actual_output, workers=workers, force=True
-            )
-        else:
-            downloaded, total, errors = self.download_datasets(
-                entries, actual_output, workers=workers
-            )
+        self._plan_head_dates = plan_head_dates
+        try:
+            if force:
+                downloaded, total, errors = self.download_datasets(
+                    entries, actual_output, workers=workers, force=True
+                )
+            else:
+                downloaded, total, errors = self.download_datasets(
+                    entries, actual_output, workers=workers
+                )
+        finally:
+            self._plan_head_dates = None
         if listing_errors:
             total += len(listing_errors)
             errors = [*errors, *listing_errors]
