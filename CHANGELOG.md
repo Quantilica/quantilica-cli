@@ -7,6 +7,17 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+## [0.31.0] - 2026-12-01
+
+### Adicionado
+
+- **`probe_use_range` no `FetcherApp`.** Parâmetro opcional (padrão `True`, sem mudança de comportamento). Com `probe_use_range=False`, o GET que substitui um HEAD recusado no `check` não envia `Range: bytes=0-0`: serve a fontes cujo `Last-Modified` muda quando a resposta é parcial. Segue pedindo `Accept-Encoding: identity`.
+- **Reuso das datas do plano no `sync --from-plan`.** O `Last-Modified` já verificado pelo `check` e gravado no plano é aproveitado pelo `sync`, que não repete o HEAD de frescor por arquivo. A política `REMOTE_ONLY` continua consultando a fonte.
+
+### Alterado
+
+- **Um cliente HTTP por thread no `check`.** As sondas de frescor do `check` reaproveitam a conexão (pooling por thread, com a mesma configuração e o estado de host do cliente do app) e os clientes são fechados ao fim da execução, em vez de abrir um cliente por sonda.
+
 ## [0.30.2] - 2026-11-28
 
 ### Adicionado
