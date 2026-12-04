@@ -71,6 +71,28 @@ from quantilica.cli.vigente import (
 
 logger = get_logger(__name__)
 
+# Lido pelo ``LakeWriter`` do quantilica-analytics: com ele ligado, a saída gravada
+# por uma revisão anterior do conversor é reconvertida. É o canal de
+# ``convert --if-converter-older`` para conversores que não recebem a opção.
+IF_CONVERTER_OLDER_ENV = "QUANTILICA_IF_CONVERTER_OLDER"
+
+
+@contextlib.contextmanager
+def _env_flag_set(name: str, enabled: bool) -> Iterator[None]:
+    """Liga a variável ``name`` (``"1"``) durante o bloco e restaura o valor anterior."""
+    if not enabled:
+        yield
+        return
+    previous = os.environ.get(name)
+    os.environ[name] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
+
 
 def _sync_accepts_summary_json(callback: Callable[..., Any] | None) -> bool:
     """``True`` se o callback do ``sync`` tem o parâmetro ``summary_json``.
@@ -888,6 +910,7 @@ class FetcherApp:
         *,
         dataset: list[str] | None = None,
         force: bool = False,
+        if_converter_older: bool = False,
     ) -> Any:
         """Chama ``func`` com os argumentos que ela aceita.
 
@@ -895,6 +918,11 @@ class FetcherApp:
         ``force`` só são repassados (como keyword) quando a assinatura os aceita
         ou tem ``**kwargs``. Se o usuário pediu um deles e ``func`` não o
         aceita, sai com código 2 em vez de ignorar a opção em silêncio.
+
+        ``if_converter_older`` é repassado como keyword quando a assinatura o
+        aceita; senão vai pela variável de ambiente ``QUANTILICA_IF_CONVERTER_OLDER``
+        durante a chamada, que o ``LakeWriter`` do analytics lê. Um conversor
+        sem revisão declarada não é afetado, então a opção nunca é erro.
         """
         try:
             params = inspect.signature(func).parameters
@@ -914,6 +942,8 @@ class FetcherApp:
                         f"[red]Erro:[/red] este conversor não suporta --{name}."
                     )
                     raise typer.Exit(2)
+            if if_converter_older and "if_converter_older" in params:
+                kwargs["if_converter_older"] = True
         # Entrada ausente não é "nada a converter": alguns conversores devolvem
         # resultado vazio sem erro nesse caso, e o lake ficaria sem aviso.
         if not input.exists():
@@ -934,7 +964,11 @@ class FetcherApp:
                         f"[dim]Bruto com versões antigas: {ignored} arquivo(s) fora "
                         "da conversão (só a versão vigente é lida).[/dim]"
                     )
-                return func(source, lake, **kwargs)
+                with _env_flag_set(
+                    IF_CONVERTER_OLDER_ENV,
+                    if_converter_older and "if_converter_older" not in kwargs,
+                ):
+                    return func(source, lake, **kwargs)
         except ViewUnavailableError as exc:
             get_console().print(f"[red]Erro:[/red] {escape(str(exc))}")
             raise typer.Exit(1) from None
@@ -1002,10 +1036,13 @@ class FetcherApp:
 
         The generated command exposes ``-i/--input``, ``--lake`` (aliases
         ``-o``/``--output``; default ``lake_root()``), ``--dataset`` (repeatable),
-        ``--force`` and ``--verbose``. ``func`` is called as
-        ``func(input, lake, dataset=..., force=...)``; the keywords are only
+        ``--force``, ``--if-converter-older`` and ``--verbose``. ``func`` is called
+        as ``func(input, lake, dataset=..., force=...)``; the keywords are only
         passed when its signature accepts them, so legacy ``func(input, output)``
-        converters keep working.
+        converters keep working. ``--if-converter-older`` reaches ``func`` as
+        ``if_converter_older=True`` when it accepts the keyword, and otherwise
+        through the ``QUANTILICA_IF_CONVERTER_OLDER`` environment variable for the
+        duration of the call (see ``quantilica.analytics.lake.LakeWriter``).
 
         If ``func`` returns an object (or dict) with ``converted``, ``skipped``
         and ``errors``, a summary is rendered and the command exits with code 1
@@ -1052,6 +1089,14 @@ class FetcherApp:
                     "--force", help="Forçar reconversão mesmo se sha256 coincidir"
                 ),
             ] = False,
+            if_converter_older: Annotated[
+                bool,
+                typer.Option(
+                    "--if-converter-older",
+                    help="Reconverter só os arquivos gravados por uma revisão "
+                    "anterior do conversor (ignora conversores sem revisão)",
+                ),
+            ] = False,
             verbose: Annotated[
                 bool, typer.Option("--verbose", help="Logs detalhados")
             ] = False,
@@ -1059,7 +1104,12 @@ class FetcherApp:
             setup_rich_logging(verbose, console=console)
             try:
                 result = self._run_convert(
-                    func, input, lake, dataset=dataset, force=force
+                    func,
+                    input,
+                    lake,
+                    dataset=dataset,
+                    force=force,
+                    if_converter_older=if_converter_older,
                 )
             except ImportError:
                 console.print(

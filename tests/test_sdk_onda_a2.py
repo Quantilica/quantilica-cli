@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from quantilica.cli.sdk import SyncPlan, SyncPlanItem
 from tests.test_sdk import _grouped, make_app
 
 runner = CliRunner()
+ENV = "QUANTILICA_IF_CONVERTER_OLDER"
 
 
 # ---------------------------------------------------------------
@@ -102,6 +104,66 @@ def test_command_convert_success(tmp_path: Path):
     assert calls == [(tmp_path, tmp_path)]
     assert "Conversão concluída" in result.output
     assert "✓" in result.output
+
+
+def test_command_convert_if_converter_older_as_keyword(tmp_path: Path):
+    app = make_app()
+    seen: list[dict] = []
+
+    @app.command_convert
+    def conv(input: Path, output: Path, *, if_converter_older: bool = False) -> None:
+        seen.append({"kw": if_converter_older, "env": os.environ.get(ENV)})
+
+    base = ["fd", "convert", "-i", str(tmp_path), "-o", str(tmp_path)]
+    assert runner.invoke(_grouped(app.app), base).exit_code == 0
+    assert (
+        runner.invoke(_grouped(app.app), [*base, "--if-converter-older"]).exit_code == 0
+    )
+    assert seen == [{"kw": False, "env": None}, {"kw": True, "env": None}]
+
+
+def test_command_convert_if_converter_older_through_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(ENV, raising=False)
+    app = make_app()
+    seen: list[str | None] = []
+
+    @app.command_convert
+    def conv(input: Path, output: Path) -> None:  # conversor sem a keyword
+        seen.append(os.environ.get(ENV))
+
+    base = ["fd", "convert", "-i", str(tmp_path), "-o", str(tmp_path)]
+    assert runner.invoke(_grouped(app.app), base).exit_code == 0
+    result = runner.invoke(_grouped(app.app), [*base, "--if-converter-older"])
+    assert result.exit_code == 0, result.output
+    assert seen == [None, "1"]
+    assert ENV not in os.environ  # restaurado depois da chamada
+
+
+def test_command_convert_if_converter_older_restores_a_previous_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv(ENV, "0")
+    app = make_app()
+
+    @app.command_convert
+    def conv(input: Path, output: Path) -> None:
+        raise RuntimeError("falha")
+
+    base = ["fd", "convert", "-i", str(tmp_path), "-o", str(tmp_path)]
+    runner.invoke(_grouped(app.app), [*base, "--if-converter-older"])
+    assert os.environ[ENV] == "0"  # mesmo quando o conversor falha
+
+
+def test_command_convert_help_lists_if_converter_older(tmp_path: Path):
+    app = make_app()
+
+    @app.command_convert
+    def conv(input: Path, output: Path) -> None: ...
+
+    result = runner.invoke(_grouped(app.app), ["fd", "convert", "--help"])
+    assert "--if-converter-older" in result.output
 
 
 def test_command_convert_defaults_to_lake_root(

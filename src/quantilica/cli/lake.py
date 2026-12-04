@@ -11,6 +11,7 @@ de modo que ``--help`` funciona sem ele.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 from collections.abc import Iterator
@@ -586,6 +587,17 @@ def select(
         typer.echo(line)
 
 
+def _accepts(func: Any, name: str) -> bool:
+    """Se ``func`` aceita a keyword ``name`` (explícita ou por ``**kwargs``)."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):  # pragma: no cover - callables sem assinatura
+        return True
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 @app.command("build")
 def build(
     input: Annotated[
@@ -658,6 +670,14 @@ def build(
         bool,
         typer.Option("--force", help="Refaz todas as tarefas e reconverte tudo"),
     ] = False,
+    if_converter_older: Annotated[
+        bool,
+        typer.Option(
+            "--if-converter-older",
+            help="Reconverte só o que foi gravado por uma revisão anterior do "
+            "conversor (o restante é pulado; conversores sem revisão não mudam)",
+        ),
+    ] = False,
     retry_errors: Annotated[
         bool,
         typer.Option(
@@ -689,6 +709,10 @@ def build(
     except ImportError as exc:
         raise _missing_analytics("build", exc) from None
 
+    if if_converter_older and not _accepts(lake_build, "if_converter_older"):
+        raise _fail(
+            "--if-converter-older pede uma versão mais nova do quantilica-analytics."
+        )
     wanted = _split_sources(sources)
     _warn_multiple_versions(input, wanted)
     wanted_datasets = (
@@ -712,6 +736,8 @@ def build(
                 retry_errors=retry_errors,
                 check_disk=not no_disk_check,
                 prevent_sleep=not allow_sleep,
+                # só vai quando pedido: um analytics mais antigo não o conhece
+                **({"if_converter_older": True} if if_converter_older else {}),
             )
     except KeyboardInterrupt:
         err_console.print(

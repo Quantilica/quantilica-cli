@@ -470,6 +470,45 @@ def test_build_options_reach_the_engine(
     assert seen["prevent_sleep"] is False
 
 
+def test_build_if_converter_older_reaches_the_engine(
+    corpus, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _need("quantilica.analytics.lake_build")
+    import quantilica.analytics.lake_build as engine
+
+    seen: list[dict] = []
+
+    def spy(input_dir, lake_dir, *, if_converter_older=False, **kwargs):
+        seen.append({"if_converter_older": if_converter_older, **kwargs})
+        return engine.BuildSummary(run_id="r", state_file=tmp_path / "r.jsonl")
+
+    monkeypatch.setattr(engine, "lake_build", spy)
+    assert runner.invoke(app, _build_args(corpus, tmp_path)).exit_code == 0
+    result = runner.invoke(app, _build_args(corpus, tmp_path, "--if-converter-older"))
+    assert result.exit_code == 0, result.output
+    assert [s["if_converter_older"] for s in seen] == [False, True]
+
+
+def test_build_if_converter_older_needs_a_newer_analytics(
+    corpus, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _need("quantilica.analytics.lake_build")
+    import quantilica.analytics.lake_build as engine
+
+    def old(input_dir, lake_dir, *, force=False):  # sem a keyword nova
+        raise AssertionError("não deveria chamar")
+
+    monkeypatch.setattr(engine, "lake_build", old)
+    result = runner.invoke(app, _build_args(corpus, tmp_path, "--if-converter-older"))
+    assert result.exit_code != 0
+    assert "mais nova do quantilica-analytics" in _plain(result.output)
+
+
+def test_build_help_lists_if_converter_older() -> None:
+    result = runner.invoke(app, ["lake", "build", "--help"])
+    assert "--if-converter-older" in _plain(result.output)
+
+
 @pytest.mark.parametrize(
     ("error", "needle"),
     [("disk", "espaço em disco"), ("build", "boom"), ("interrupt", "retomar")],
