@@ -7,6 +7,8 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+## [0.32.0] - 2026-12-04
+
 ### Adicionado
 
 - **`convert --if-converter-older`** (comando padrão de `FetcherApp.command_convert`) e **`lake build --if-converter-older`**: reconvertem só o que foi gravado por uma revisão anterior do conversor, sem reconstruir tudo. O conversor declara a revisão (`LakeWriter(converter_revision=N)` do `quantilica-analytics`); sem revisão declarada a opção não muda nada, e sem a opção o comportamento é o de antes. No `convert`, a opção chega à função como `if_converter_older=True` quando a assinatura a aceita e, senão, pela variável `QUANTILICA_IF_CONVERTER_OLDER` durante a chamada (restaurada depois). No `lake build`, exige um `quantilica-analytics` que aceite `if_converter_older` e falha com mensagem clara se o instalado não aceita.
