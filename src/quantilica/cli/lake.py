@@ -713,6 +713,8 @@ def build(
         raise _fail(
             "--if-converter-older pede uma versão mais nova do quantilica-analytics."
         )
+    # só vai quando pedido: um analytics mais antigo não conhece a keyword
+    extra: dict[str, Any] = {"if_converter_older": True} if if_converter_older else {}
     wanted = _split_sources(sources)
     _warn_multiple_versions(input, wanted)
     wanted_datasets = (
@@ -736,8 +738,7 @@ def build(
                 retry_errors=retry_errors,
                 check_disk=not no_disk_check,
                 prevent_sleep=not allow_sleep,
-                # só vai quando pedido: um analytics mais antigo não o conhece
-                **({"if_converter_older": True} if if_converter_older else {}),
+                **extra,
             )
     except KeyboardInterrupt:
         err_console.print(
