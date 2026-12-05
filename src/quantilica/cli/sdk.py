@@ -1504,7 +1504,7 @@ class FetcherApp:
 
         ``None`` (sem ``probe_*`` declarado, ou cliente que não é HTTP) significa
         "use ``self.client``", como sempre. O cliente devolvido ainda não foi
-        aberto: o ``HttpClient`` do core monta o httpx no ``__enter__`` com o
+        aberto: o ``HttpClient`` do core monta o httpx2 no ``__enter__`` com o
         timeout que o objeto tem NAQUELE momento, então o orçamento é definido
         aqui, antes do ``with``. É um objeto novo a cada chamada (não mexe no
         cliente do app, que as threads de um ``sync`` ou ``check`` compartilham).

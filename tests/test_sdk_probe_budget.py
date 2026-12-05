@@ -100,7 +100,7 @@ def test_probe_budget_applies_to_check_head(tmp_path: Path, monkeypatch):
 
 
 def test_probe_timeout_is_set_before_entering_the_client(monkeypatch):
-    """O httpx nasce no ``__enter__``: o timeout tem de estar lá dentro do ``with``."""
+    """O httpx2 nasce no ``__enter__``: o timeout tem de estar lá dentro do ``with``."""
     _clear_env(monkeypatch)
     app = make_app(
         client=_client(_Wire(_unavailable)), probe_timeout=30.0, probe_attempts=2
