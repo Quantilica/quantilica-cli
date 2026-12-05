@@ -730,9 +730,8 @@ class FetcherApp:
             HEAD de frescor. ``None`` mantém a do cliente.
         probe_fail_fast_on_connect: Se ``True``, um HEAD que não consegue
             CONECTAR (``ConnectTimeout``/``ConnectError`` depois de esgotadas as
-            tentativas) significa fonte fora do ar: no ``sync`` o arquivo falha
-            na hora (``fonte inacessível``), sem tentar o download; no
-            ``check`` o item sai ``download`` com motivo
+            tentativas) significa fonte fora do ar: só o ``check`` age assim (no
+            ``sync`` o HEAD que falha devolve ``None`` e o GET decide); o item sai ``download`` com motivo
             ``metadata-unavailable: fonte inacessível (...)``, e o
             ``sync --from-plan`` seguinte o acusa como erro. No ``check``, o
             host só é dado como fora do ar com confirmação: uma segunda sonda,
@@ -1723,13 +1722,10 @@ class FetcherApp:
     def _safe_head_date(self, url: str) -> dt.date | None:
         """Data do ``Last-Modified`` por HEAD, ou ``None`` se indisponível.
 
-        Usa o orçamento ``probe_*`` do app, se declarado. Falha de HEAD não
-        impede o download (devolve ``None``), exceto, com
-        ``probe_fail_fast_on_connect``, a falta de CONEXÃO.
-
-        Raises:
-            FetchError: Só com ``probe_fail_fast_on_connect``, se a conexão com
-                a fonte não se estabelece.
+        Usa o orçamento ``probe_*`` do app, se declarado. Falha de HEAD, inclusive
+        a de conexão, nunca impede o download (devolve ``None``): o GET, com os
+        seus retries, decide. A falha rápida de
+        ``probe_fail_fast_on_connect`` é só do ``check`` (``check_entry``).
         """
         policy = None
         if getattr(self, "freshness_policy", None):
@@ -1745,11 +1741,7 @@ class FetcherApp:
                 # própria entrada, não de uma sondagem remota.
                 return None
         with self._probe_scope() as client:
-            last_modified = self._head_date_with(client, url, policy)
-            failure = getattr(client, "connect_failure", None)
-            if failure is not None and self.probe_fail_fast_on_connect:
-                raise self._sem_conexao(url, client, failure)
-        return last_modified
+            return self._head_date_with(client, url, policy)
 
     def _head_date_with(self, client: Any, url: str, policy: Any) -> dt.date | None:
         with contextlib.suppress(Exception):
@@ -1842,6 +1834,15 @@ class FetcherApp:
             p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg
             for p in sig.parameters.values()
         )
+
+    def download_skip_reason(self, entry: dict[str, Any], path: Path) -> str | None:
+        """Gancho opcional: motivo de um download que não deve contar como baixado.
+
+        Chamado pelo ``sync`` depois de ``download_entry`` devolver ``path``.
+        Se devolver um texto, a entrada vai para ``skipped_items`` do resumo com
+        esse motivo (sem erro); ``None`` (padrão) mantém o sucesso normal.
+        """
+        return None
 
     def download_entry(
         self,
@@ -2006,12 +2007,20 @@ class FetcherApp:
                 with pool.acquire(description=f"[cyan]{eid}[/cyan]") as cb:
                     measured = stats.track().forwarding(cb)
                     if force:
-                        self.download_entry(
+                        saved = self.download_entry(
                             entry, output_dir, progress=measured, force=True
                         )
                     else:
-                        self.download_entry(entry, output_dir, progress=measured)
-                    stats.succeeded(measured)
+                        saved = self.download_entry(
+                            entry, output_dir, progress=measured
+                        )
+                    reason = self.download_skip_reason(entry, saved)
+                    if reason:
+                        # Gancho do plugin: o arquivo não foi mantido (não conta
+                        # como baixado) e também não é erro.
+                        stats.skipped(str(eid), reason)
+                    else:
+                        stats.succeeded(measured)
                     return True
             except Exception as exc:
                 eid = str(entry.get("id", "unknown"))

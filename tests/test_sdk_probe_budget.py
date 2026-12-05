@@ -8,7 +8,6 @@ from typing import Any
 
 import httpx2
 import pytest
-from quantilica.core.exceptions import FetchError
 from quantilica.core.http import HttpClient
 from typer.testing import CliRunner
 
@@ -142,9 +141,10 @@ def test_probe_budget_in_worker_threads_of_sync(tmp_path: Path, monkeypatch):
     )
     downloaded, total, errors = app.download_datasets([ENTRY], tmp_path, workers=1)
     assert (downloaded, total) == (0, 1)
-    assert wire.methods == ["HEAD", "HEAD"]
-    assert {t["connect"] for _, t in wire.calls} == {30.0}
-    assert "fonte inacessível" in errors[0][1]
+    # Os 2 HEADs do orçamento do probe vêm primeiro; o download decide depois.
+    assert wire.methods[:2] == ["HEAD", "HEAD"]
+    assert {t["connect"] for _, t in wire.calls[:2]} == {30.0}
+    assert len(errors) == 1
 
 
 # ---------------------------------------------------------------
@@ -243,9 +243,26 @@ def test_invalid_probe_params_are_refused(kwargs):
 # ---------------------------------------------------------------
 
 
-def test_fail_fast_sync_fails_without_trying_the_download(tmp_path: Path, monkeypatch):
+def test_fail_fast_sync_head_failure_does_not_abort_the_download(
+    tmp_path: Path, monkeypatch
+):
+    """No sync o HEAD que não conecta devolve None; o GET decide e baixa."""
     _clear_env(monkeypatch)
-    wire = _Wire(_connect_error)
+
+    heads = {"n": 0}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        # Só os 2 HEADs do orçamento do probe falham (soluço de conexão); o
+        # download em si, com os seus retries, conecta.
+        if request.method == "HEAD":
+            heads["n"] += 1
+            if heads["n"] <= 2:
+                raise httpx2.ConnectTimeout("sem rota", request=request)
+        return httpx2.Response(
+            200, content=b"0123456789", headers={"Content-Length": "10"}
+        )
+
+    wire = _Wire(handler)
     app = make_app(
         client=_client(wire),
         probe_timeout=30.0,
@@ -253,9 +270,46 @@ def test_fail_fast_sync_fails_without_trying_the_download(tmp_path: Path, monkey
         probe_retry_delay=0.0,
         probe_fail_fast_on_connect=True,
     )
-    with pytest.raises(FetchError, match="fonte inacessível"):
+    path = app.download_entry(ENTRY, tmp_path)
+    assert path.read_bytes() == b"0123456789"
+    assert wire.methods[:2] == ["HEAD", "HEAD"]
+    assert "GET" in wire.methods
+
+
+def test_fail_fast_sync_fails_when_the_get_also_fails(tmp_path: Path, monkeypatch):
+    _clear_env(monkeypatch)
+    wire = _Wire(_connect_error)
+    app = make_app(
+        client=_client(wire, attempts=2),
+        probe_timeout=30.0,
+        probe_attempts=2,
+        probe_retry_delay=0.0,
+        probe_fail_fast_on_connect=True,
+    )
+    with pytest.raises(Exception, match="attempt"):
         app.download_entry(ENTRY, tmp_path)
-    # Só os 2 HEADs do orçamento: nem segundo HEAD (política) nem GET do download.
+    # Os 2 HEADs do probe e ainda as tentativas do próprio download.
+    assert len(wire.methods) > 2
+
+
+def test_fail_fast_check_still_fails_fast_when_sync_would_not(
+    tmp_path: Path, monkeypatch
+):
+    _clear_env(monkeypatch)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectTimeout("sem rota", request=request)
+
+    wire = _Wire(handler)
+    app = make_app(
+        client=_client(wire),
+        probe_timeout=30.0,
+        probe_attempts=2,
+        probe_retry_delay=0.0,
+        probe_fail_fast_on_connect=True,
+    )
+    item = app.check_entry(ENTRY, tmp_path)
+    assert item.reason.startswith("metadata-unavailable: fonte inacessível")
     assert wire.methods == ["HEAD", "HEAD"]
 
 
@@ -528,8 +582,8 @@ def test_sync_has_no_host_memory(tmp_path: Path, monkeypatch):
         1, 0.0, "ConnectError", confirmado=True
     )
     downloaded, total, errors = app.download_datasets(_entries(4), tmp_path, workers=1)
-    assert (downloaded, total, len(errors)) == (3, 4, 1)
-    assert "fonte inacessível" in errors[0][1]
+    # Os 2 HEADs do probe do 1o arquivo falham, mas o download conecta.
+    assert (downloaded, total, len(errors)) == (4, 4, 0)
 
     # --dry-run não levanta erro por memória de host
     assert app.download_entry(ENTRY, tmp_path, dry_run=True).name.startswith(
@@ -539,7 +593,9 @@ def test_sync_has_no_host_memory(tmp_path: Path, monkeypatch):
     app, wire = _fail_fast_app(_connect_error)
     downloaded, total, errors = app.download_datasets(_entries(6), tmp_path, workers=1)
     assert (downloaded, total, len(errors)) == (0, 6, 6)
-    assert wire.methods == ["HEAD"] * 12  # cada arquivo gasta o próprio orçamento
+    # cada arquivo gasta o próprio orçamento (2 HEADs) e tenta o download
+    assert all(m == "HEAD" for m in wire.methods)
+    assert len(wire.methods) > 12
 
 
 def test_retry_after_is_capped_by_the_probe_retry_delay(tmp_path: Path, monkeypatch):
@@ -608,8 +664,9 @@ def test_check_then_sync_from_plan_reports_the_error(tmp_path: Path, monkeypatch
     assert result.exit_code == 1, result.output
     data = json.loads(summary.read_text(encoding="utf-8"))
     assert data["errors"][0]["id"] == "exp-monthly"
-    assert "fonte inacessível" in data["errors"][0]["message"]
-    assert wire.methods == ["HEAD", "HEAD"]
+    # No sync o HEAD de frescor não aborta mais: o download tenta e falha por si.
+    assert "fonte inacessível" not in data["errors"][0]["message"]
+    assert len(wire.methods) > 2
 
 
 def test_failed_head_is_not_repeated_by_the_second_probe(tmp_path: Path, monkeypatch):
@@ -656,3 +713,62 @@ def test_probe_sleep_cap_does_not_reach_the_host_guard(tmp_path: Path, monkeypat
     start = time.monotonic()
     probe._sleep(30.0)
     assert time.monotonic() - start < 5.0
+
+
+# ---------------------------------------------------------------
+# gancho download_skip_reason
+# ---------------------------------------------------------------
+
+
+def _hook_app(reason, **kwargs: Any):
+    class _App(type(make_app())):  # type: ignore[misc]
+        def download_skip_reason(self, entry, path):
+            return reason(entry, path) if callable(reason) else reason
+
+    from tests.test_sdk import ALIASES, GROUPS
+
+    return _App(
+        name="comex-fetcher",
+        groups_dict=GROUPS,
+        aliases_dict=ALIASES,
+        list_datasets=sample_list_datasets,
+        **kwargs,
+    )
+
+
+def test_skip_reason_hook_default_is_none(tmp_path: Path):
+    assert make_app().download_skip_reason(ENTRY, tmp_path / "x") is None
+
+
+def test_skip_reason_hook_moves_entry_to_skipped_items(tmp_path: Path, monkeypatch):
+    _clear_env(monkeypatch)
+    app = _hook_app("geracao-descartada", client=_client(_Wire(_scripted(set()))))
+    summary = tmp_path / "summary.json"
+    result = runner.invoke(
+        _grouped(app.app),
+        [
+            "fd",
+            "sync",
+            "exp",
+            "-o",
+            str(tmp_path / "data"),
+            "--workers",
+            "1",
+            "--summary-json",
+            str(summary),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(summary.read_text(encoding="utf-8"))
+    assert data["failed"] == 0
+    assert data["downloaded"] == 0
+    assert data["skipped_items"] == [
+        {"id": ENTRY["id"], "reason": "geracao-descartada"}
+    ]
+
+
+def test_without_skip_reason_nothing_changes(tmp_path: Path, monkeypatch):
+    _clear_env(monkeypatch)
+    app = _hook_app(None, client=_client(_Wire(_scripted(set()))))
+    downloaded, total, errors = app.download_datasets([ENTRY], tmp_path, workers=1)
+    assert (downloaded, total, errors) == (1, 1, [])
