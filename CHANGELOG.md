@@ -7,6 +7,16 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+## [0.33.0] - 2026-12-05
+
+### Adicionado
+
+- **Gancho `FetcherApp.download_skip_reason(entry, path)`.** Um plugin pode declarar que o download de uma entrada foi descartado de propósito (por exemplo, geração anterior à vigente); o `sync` registra a entrada como pulada, com o motivo, em `skipped_items`, e não a conta como baixada nem como falha. Sem o gancho, nada muda.
+
+### Corrigido
+
+- **`sync`: o HEAD de frescor que falha na conexão não derruba mais o download.** Com `probe_fail_fast_on_connect`, a falha de conexão do HEAD (2 tentativas curtas) abortava o arquivo sem tentar o GET, que tem mais tentativas, tempo maior e retomada. Agora o HEAD sem resposta vale como data desconhecida e o download decide. O `check` continua falhando rápido. No `sync`, a mensagem de uma queda de conexão passa a vir do download, e não mais de "fonte inacessível".
+
 ## [0.32.0] - 2026-12-04
 
 ### Adicionado
