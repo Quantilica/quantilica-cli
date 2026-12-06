@@ -124,22 +124,44 @@ def test_coerce_source_datetime_aceita_formas_da_entrada():
         assert _coerce_source_datetime(bad) is None
 
 
-def test_ftp_recebe_remote_modified_e_remote_size_da_entrada(tmp_path):
+def test_ftp_com_listagem_inteira_recebe_a_dica_de_frescor_e_a_data(tmp_path):
     client = _FtpSignatureClient()
     app = _app(client)
     entry = _entry(remote_modified="2016-04-25T10:00:00Z", remote_size=1234)
     app.download_entry(entry, tmp_path)
     (call,) = client.calls
-    assert call["remote_modified"] == dt.datetime(2016, 4, 25, 10, tzinfo=dt.UTC)
+    when = dt.datetime(2016, 4, 25, 10, tzinfo=dt.UTC)
+    assert call["remote_modified"] == when
     assert call["remote_size"] == 1234
+    assert call["source_modified"] == when
     assert call["modified_source"] == "list"
-    assert call["source_modified"] is None
+
+
+def test_remote_size_sozinho_nao_liga_a_retencao_do_ftp(tmp_path):
+    client = _FtpSignatureClient()
+    app = _app(client)
+    app.download_entry(_entry(remote_size=1234), tmp_path)
+    (call,) = client.calls
+    assert call["remote_size"] is None
+    assert call["remote_modified"] is None
+
+
+def test_data_so_de_metadado_nao_liga_a_retencao_do_ftp(tmp_path):
+    client = _FtpSignatureClient()
+    app = _app(client)
+    entry = _entry(source_modified="2026-11-05T00:00:00Z", modified_source="list")
+    app.download_entry(entry, tmp_path)
+    (call,) = client.calls
+    assert call["source_modified"] == dt.datetime(2026, 11, 5, tzinfo=dt.UTC)
+    assert call["modified_source"] == "list"
+    assert call["remote_modified"] is None
+    assert call["remote_size"] is None
 
 
 def test_entrada_declara_a_procedencia_do_catalogo(tmp_path):
     client = _HttpSignatureClient()
     app = _app(client)
-    entry = _entry(remote_modified="2026-11-30T00:00:00Z", modified_source="catalogo")
+    entry = _entry(source_modified="2026-11-30T00:00:00Z", modified_source="catalogo")
     app.download_entry(entry, tmp_path)
     (call,) = client.calls
     assert call["source_modified"] == dt.datetime(2026, 11, 30, tzinfo=dt.UTC)
@@ -164,7 +186,7 @@ def test_head_do_plano_vence_a_data_do_catalogo(tmp_path):
     url = _entry()["url"]
     app._plan_head_times = {url: dt.datetime(2026, 12, 5, 17, tzinfo=dt.UTC)}
     app._plan_head_dates = {url: dt.date(2026, 12, 5)}
-    entry = _entry(remote_modified="2020-01-01T00:00:00Z", modified_source="catalogo")
+    entry = _entry(source_modified="2020-01-01T00:00:00Z", modified_source="catalogo")
     app.download_entry(entry, tmp_path)
     (call,) = client.calls
     assert call["source_modified"] == dt.datetime(2026, 12, 5, 17, tzinfo=dt.UTC)
@@ -199,7 +221,7 @@ def test_procedencia_padrao_como_atributo_de_classe(tmp_path):
 def test_data_conhecida_nao_e_trocada_pela_procedencia_padrao(tmp_path):
     client = _HttpSignatureClient()
     app = _app(client, default_modified_source="coleta")
-    entry = _entry(remote_modified="2026-11-30T00:00:00Z", modified_source="catalogo")
+    entry = _entry(source_modified="2026-11-30T00:00:00Z", modified_source="catalogo")
     app.download_entry(entry, tmp_path)
     assert client.calls[0]["modified_source"] == "catalogo"
 
@@ -275,7 +297,7 @@ class TestComCoreReal:
     def test_data_do_catalogo_chega_ao_sidecar(self, tmp_path: Path):
         app = _app(self._client())
         entry = _entry(
-            remote_modified="2026-11-30T00:00:00Z", modified_source="catalogo"
+            source_modified="2026-11-30T00:00:00Z", modified_source="catalogo"
         )
         out = app.download_entry(entry, tmp_path)
         meta = self._meta(out)
@@ -295,7 +317,7 @@ class TestComCoreReal:
         client = self._client({"Last-Modified": "Sun, 06 Dec 2026 09:30:00 GMT"})
         app = _app(client, default_modified_source="coleta")
         entry = _entry(
-            remote_modified="2020-01-01T00:00:00Z", modified_source="catalogo"
+            source_modified="2020-01-01T00:00:00Z", modified_source="catalogo"
         )
         out = app.download_entry(entry, tmp_path)
         meta = self._meta(out)

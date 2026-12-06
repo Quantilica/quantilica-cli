@@ -1826,15 +1826,19 @@ class FetcherApp:
         source_modified: dt.datetime | None = None,
         modified_source: str | None = None,
         remote_size: int | None = None,
+        remote_modified: dt.datetime | None = None,
     ) -> Path:
         """Baixa ``url`` em ``output`` com o ``download_with_manifest`` do cliente.
 
-        ``source_modified``/``modified_source``/``remote_size`` são o que o
-        chamador já sabe da origem (catálogo, listagem, HEAD do plano) e vão ao
-        sidecar (``source_meta``); só são repassados se o cliente aceita o
-        parâmetro, e o que o servidor responde na hora (``Last-Modified``,
-        ``MDTM``) continua valendo mais que a data do chamador. Sem data
-        nenhuma, vale ``default_modified_source`` (ex.: ``"coleta"``).
+        ``source_modified``/``modified_source`` são o que o chamador já sabe da
+        origem (catálogo, listagem, HEAD do plano) e vão ao sidecar
+        (``source_meta``); só são repassados se o cliente aceita o parâmetro, e
+        o que o servidor responde na hora (``Last-Modified``, ``MDTM``)
+        continua valendo mais que a data do chamador. Sem data nenhuma, vale
+        ``default_modified_source`` (ex.: ``"coleta"``).
+        ``remote_size``/``remote_modified`` (a listagem do FTP, em UTC) vão
+        juntos e só a um cliente que os aceita: ligam a retenção só do sidecar
+        sem conexão de sondagem.
         """
         if dataset_id:
             resolved_dataset_id = dataset_id
@@ -1879,16 +1883,21 @@ class FetcherApp:
         if source_modified is None and origin is None:
             origin = self.default_modified_source
         if source_modified is not None:
-            if self._client_accepts("remote_modified"):
-                # Cliente de listagem (FtpClient): é a data da listagem do
-                # chamador (UTC); o MDTM do servidor ainda vence na gravação.
-                extra["remote_modified"] = source_modified
-            elif self._client_accepts("source_modified"):
+            if self._client_accepts("source_modified"):
                 extra["source_modified"] = source_modified
+            else:
+                # Sem a data, a procedência sozinha diria que não há data.
+                origin = None
         if origin is not None and self._client_accepts("modified_source"):
             extra["modified_source"] = origin
-        if remote_size is not None and self._client_accepts("remote_size"):
+        if (
+            remote_size is not None
+            and remote_modified is not None
+            and self._client_accepts("remote_size")
+            and self._client_accepts("remote_modified")
+        ):
             extra["remote_size"] = remote_size
+            extra["remote_modified"] = remote_modified
         return self.client.download_with_manifest(
             url,
             output,
@@ -1906,11 +1915,19 @@ class FetcherApp:
         que houver) para o ``_download_file``, só se ele os aceita (um
         ``_download_file`` sobrescrito por um fetcher antigo não os recebe).
 
-        Data: ``entry["remote_modified"]`` (listagem ou catálogo; a
-        procedência é ``entry["modified_source"]``, ``"list"`` se ausente); a
-        data do HEAD do ``check`` no plano (``"header"``) vence a da entrada,
-        por ser a do próprio servidor. O tamanho
-        é ``entry["remote_size"]``. Valor ilegível é ignorado.
+        Chaves da entrada (todas opcionais; valor ilegível é ignorado):
+
+        * ``source_modified`` e ``modified_source``: data de origem que o
+          catálogo conhece e sua procedência (``"catalogo"``, ``"list"``,
+          ``"api"``...). Só vira metadado do sidecar, sem efeito no frescor.
+        * ``remote_modified`` e ``remote_size``: a listagem (FTP). A data vale
+          como ``source_modified`` com procedência ``"list"`` quando não há
+          ``source_modified``; o par, quando vem inteiro, também chega ao
+          ``FtpClient`` como dica de frescor (ver ``_download_file``). O
+          tamanho sozinho não é repassado: ele ligaria essa dica sem a data.
+
+        A data do HEAD do ``check`` no plano (``"header"``) vence a da entrada,
+        por ser a do próprio servidor.
         """
         found: dict[str, Any] = {}
         declared = entry.get("modified_source")
@@ -1921,19 +1938,29 @@ class FetcherApp:
             if plan_times is not None and not self._is_remote_only()
             else None
         )
-        entry_date = _coerce_source_datetime(entry.get("remote_modified"))
+        listed = _coerce_source_datetime(entry.get("remote_modified"))
+        catalogued = _coerce_source_datetime(entry.get("source_modified"))
         if plan_time is not None:
             # O HEAD do ``check`` é o servidor falando: vence a data do catálogo.
             found["source_modified"] = plan_time
             found["modified_source"] = "header"
-        elif entry_date is not None:
-            found["source_modified"] = entry_date
+        elif catalogued is not None:
+            found["source_modified"] = catalogued
+            found["modified_source"] = declared_source or "catalogo"
+        elif listed is not None:
+            found["source_modified"] = listed
             found["modified_source"] = declared_source or "list"
         elif declared_source:
             found["modified_source"] = declared_source
         size = entry.get("remote_size")
-        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+        if (
+            listed is not None
+            and isinstance(size, int)
+            and not isinstance(size, bool)
+            and size >= 0
+        ):
             found["remote_size"] = size
+            found["remote_modified"] = listed
         if not found:
             return {}
         try:
