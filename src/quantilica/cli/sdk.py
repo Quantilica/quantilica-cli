@@ -352,6 +352,11 @@ class CheckPlanItem:
             (todas as URLs da entrada responderam 404 no HEAD).
         reason: Machine-readable reason for the action.
         entry: Original dataset entry (allows ``sync --from-plan`` round-trip).
+        remote_last_modified_source: Origin of ``remote_last_modified``:
+            ``"header"`` only when the generic probe read it from the server's
+            ``Last-Modified``. ``None`` (default, also in plans written by older
+            versions and by overridden ``check_entry``) means unknown: the date
+            is then not recorded as a header date in the sidecar.
     """
 
     dataset: str
@@ -366,6 +371,7 @@ class CheckPlanItem:
     action: str
     reason: str
     entry: dict[str, Any]
+    remote_last_modified_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -432,6 +438,11 @@ class CheckPlan:
                     "action": it.action,
                     "reason": it.reason,
                     "entry": it.entry,
+                    **(
+                        {"remote_last_modified_source": it.remote_last_modified_source}
+                        if it.remote_last_modified_source
+                        else {}
+                    ),
                 }
                 for it in self.items
             ],
@@ -488,6 +499,11 @@ class CheckPlan:
                     action=action,
                     reason=str(raw.get("reason", "")),
                     entry=entry,
+                    remote_last_modified_source=(
+                        str(raw["remote_last_modified_source"])
+                        if raw.get("remote_last_modified_source")
+                        else None
+                    ),
                 )
             )
         return cls(
@@ -1825,8 +1841,6 @@ class FetcherApp:
         expected_format: str | None = None,
         source_modified: dt.datetime | None = None,
         modified_source: str | None = None,
-        remote_size: int | None = None,
-        remote_modified: dt.datetime | None = None,
     ) -> Path:
         """Baixa ``url`` em ``output`` com o ``download_with_manifest`` do cliente.
 
@@ -1835,10 +1849,12 @@ class FetcherApp:
         (``source_meta``); só são repassados se o cliente aceita o parâmetro, e
         o que o servidor responde na hora (``Last-Modified``, ``MDTM``)
         continua valendo mais que a data do chamador. Sem data nenhuma, vale
-        ``default_modified_source`` (ex.: ``"coleta"``).
-        ``remote_size``/``remote_modified`` (a listagem do FTP, em UTC) vão
-        juntos e só a um cliente que os aceita: ligam a retenção só do sidecar
-        sem conexão de sondagem.
+        ``default_modified_source`` (ex.: ``"coleta"``). Uma procedência sem
+        data só vai ao cliente quando é ``"coleta"``.
+
+        Nada daqui liga a dica de frescor do FTP (``remote_size`` e
+        ``remote_modified`` do ``FtpClient``): a data do ``LIST`` tem precisão
+        de minuto ou de dia e hora local, e nunca igualaria o ``MDTM`` gravado.
         """
         if dataset_id:
             resolved_dataset_id = dataset_id
@@ -1882,6 +1898,10 @@ class FetcherApp:
         origin = modified_source
         if source_modified is None and origin is None:
             origin = self.default_modified_source
+        if source_modified is None and origin != "coleta":
+            # Sem data, só "coleta" explica a ausência; outra procedência
+            # sozinha afirmaria uma data que não existe.
+            origin = None
         if source_modified is not None:
             if self._client_accepts("source_modified"):
                 extra["source_modified"] = source_modified
@@ -1890,14 +1910,6 @@ class FetcherApp:
                 origin = None
         if origin is not None and self._client_accepts("modified_source"):
             extra["modified_source"] = origin
-        if (
-            remote_size is not None
-            and remote_modified is not None
-            and self._client_accepts("remote_size")
-            and self._client_accepts("remote_modified")
-        ):
-            extra["remote_size"] = remote_size
-            extra["remote_modified"] = remote_modified
         return self.client.download_with_manifest(
             url,
             output,
@@ -1911,23 +1923,25 @@ class FetcherApp:
     def _source_origin_kwargs(self, entry: dict[str, Any], url: str) -> dict[str, Any]:
         """O que o plano e a entrada já sabem da origem de ``url``.
 
-        Devolve ``source_modified``, ``modified_source`` e ``remote_size`` (os
-        que houver) para o ``_download_file``, só se ele os aceita (um
-        ``_download_file`` sobrescrito por um fetcher antigo não os recebe).
+        Devolve ``source_modified`` e ``modified_source`` (os que houver) para
+        o ``_download_file``, só se ele os aceita (um ``_download_file``
+        sobrescrito por um fetcher antigo não os recebe). É só metadado do
+        sidecar: nada aqui muda o frescor.
 
         Chaves da entrada (todas opcionais; valor ilegível é ignorado):
 
         * ``source_modified`` e ``modified_source``: data de origem que o
           catálogo conhece e sua procedência (``"catalogo"``, ``"list"``,
-          ``"api"``...). Só vira metadado do sidecar, sem efeito no frescor.
-        * ``remote_modified`` e ``remote_size``: a listagem (FTP). A data vale
-          como ``source_modified`` com procedência ``"list"`` quando não há
-          ``source_modified``; o par, quando vem inteiro, também chega ao
-          ``FtpClient`` como dica de frescor (ver ``_download_file``). O
-          tamanho sozinho não é repassado: ele ligaria essa dica sem a data.
+          ``"api"``...; ``"catalogo"`` se ausente).
+        * ``remote_modified``: a data da listagem. Sem ``modified_source``
+          declarado, a procedência é ``"list"`` se o cliente é um
+          ``FtpClient`` e ``"catalogo"`` nos demais.
+        * ``remote_size``: ignorado (só serviria à dica de frescor do FTP).
 
-        A data do HEAD do ``check`` no plano (``"header"``) vence a da entrada,
-        por ser a do próprio servidor.
+        A data do HEAD do plano vale ``"header"``, e vence a da entrada, por
+        ser a do servidor, mas só quando o plano diz que ela veio do
+        ``Last-Modified`` da sonda genérica (``remote_last_modified_source``):
+        um ``check_entry`` próprio pode pôr no plano a data de um catálogo.
         """
         found: dict[str, Any] = {}
         declared = entry.get("modified_source")
@@ -1941,7 +1955,6 @@ class FetcherApp:
         listed = _coerce_source_datetime(entry.get("remote_modified"))
         catalogued = _coerce_source_datetime(entry.get("source_modified"))
         if plan_time is not None:
-            # O HEAD do ``check`` é o servidor falando: vence a data do catálogo.
             found["source_modified"] = plan_time
             found["modified_source"] = "header"
         elif catalogued is not None:
@@ -1949,18 +1962,9 @@ class FetcherApp:
             found["modified_source"] = declared_source or "catalogo"
         elif listed is not None:
             found["source_modified"] = listed
-            found["modified_source"] = declared_source or "list"
-        elif declared_source:
-            found["modified_source"] = declared_source
-        size = entry.get("remote_size")
-        if (
-            listed is not None
-            and isinstance(size, int)
-            and not isinstance(size, bool)
-            and size >= 0
-        ):
-            found["remote_size"] = size
-            found["remote_modified"] = listed
+            found["modified_source"] = declared_source or (
+                "list" if isinstance(self.client, FtpClient) else "catalogo"
+            )
         if not found:
             return {}
         try:
@@ -2358,6 +2362,9 @@ class FetcherApp:
             action=action,
             reason=reason,
             entry=dict(entry),
+            remote_last_modified_source=(
+                "header" if head.headers.get("Last-Modified") else None
+            ),
         )
 
     def entry_from_plan(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -2484,6 +2491,9 @@ class FetcherApp:
             action=action,
             reason=reason,
             entry=dict(entry),
+            remote_last_modified_source="header"
+            if headers.get("Last-Modified")
+            else None,
         )
 
     def _check_entry_isolated(
@@ -2734,7 +2744,11 @@ class FetcherApp:
                     entry_url = str(item.entry.get("url") or "")
                     if entry_url:
                         plan_head_dates[entry_url] = parsed_lm
-                    parsed_time = _parse_head_datetime(item.remote_last_modified)
+                    parsed_time = (
+                        _parse_head_datetime(item.remote_last_modified)
+                        if item.remote_last_modified_source == "header"
+                        else None
+                    )
                     if parsed_time is not None:
                         if item.url:
                             plan_head_times[item.url] = parsed_time

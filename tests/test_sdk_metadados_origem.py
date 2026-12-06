@@ -124,29 +124,69 @@ def test_coerce_source_datetime_aceita_formas_da_entrada():
         assert _coerce_source_datetime(bad) is None
 
 
-def test_ftp_com_listagem_inteira_recebe_a_dica_de_frescor_e_a_data(tmp_path):
+def test_ftp_nunca_recebe_a_dica_de_frescor_do_cli(tmp_path):
+    """remote_size/remote_modified do FtpClient ligariam a retencao so do sidecar."""
     client = _FtpSignatureClient()
     app = _app(client)
     entry = _entry(remote_modified="2016-04-25T10:00:00Z", remote_size=1234)
     app.download_entry(entry, tmp_path)
     (call,) = client.calls
-    when = dt.datetime(2016, 4, 25, 10, tzinfo=dt.UTC)
-    assert call["remote_modified"] == when
-    assert call["remote_size"] == 1234
-    assert call["source_modified"] == when
-    assert call["modified_source"] == "list"
+    assert call["remote_modified"] is None
+    assert call["remote_size"] is None
+    # A data da listagem vai só como metadado (este cliente falso não é um
+    # FtpClient: a procedência "list" é testada com o FtpClient de verdade).
+    assert call["source_modified"] == dt.datetime(2016, 4, 25, 10, tzinfo=dt.UTC)
+    assert call["modified_source"] == "catalogo"
 
 
-def test_remote_size_sozinho_nao_liga_a_retencao_do_ftp(tmp_path):
+def test_remote_size_sozinho_nao_e_repassado(tmp_path):
     client = _FtpSignatureClient()
     app = _app(client)
     app.download_entry(_entry(remote_size=1234), tmp_path)
     (call,) = client.calls
     assert call["remote_size"] is None
     assert call["remote_modified"] is None
+    assert call["source_modified"] is None
 
 
-def test_data_so_de_metadado_nao_liga_a_retencao_do_ftp(tmp_path):
+def test_remote_modified_sem_procedencia_declarada_so_e_list_no_ftp(tmp_path):
+    from quantilica.core.ftp import FtpClient
+
+    entry = _entry(remote_modified="2016-04-25T10:00:00Z")
+
+    ftp = FtpClient("ftp.example.test")
+    calls: list[dict[str, Any]] = []
+
+    def fake(
+        url,
+        target_path,
+        *,
+        source_id,
+        dataset_id,
+        producer,
+        progress=None,
+        source_modified=None,
+        modified_source=None,
+    ):
+        calls.append(
+            {"source_modified": source_modified, "modified_source": modified_source}
+        )
+        return target_path
+
+    ftp.download_with_manifest = fake  # type: ignore[method-assign]
+    _app(ftp).download_entry(entry, tmp_path)
+    assert calls[-1]["modified_source"] == "list"
+
+    http = _HttpSignatureClient()
+    _app(http).download_entry(entry, tmp_path)
+    assert http.calls[-1]["modified_source"] == "catalogo"
+    # Declarada, a procedência da entrada vale em qualquer cliente.
+    http2 = _HttpSignatureClient()
+    _app(http2).download_entry({**entry, "modified_source": "api"}, tmp_path)
+    assert http2.calls[-1]["modified_source"] == "api"
+
+
+def test_data_so_de_metadado_chega_como_source_modified(tmp_path):
     client = _FtpSignatureClient()
     app = _app(client)
     entry = _entry(source_modified="2026-11-05T00:00:00Z", modified_source="list")
@@ -155,7 +195,20 @@ def test_data_so_de_metadado_nao_liga_a_retencao_do_ftp(tmp_path):
     assert call["source_modified"] == dt.datetime(2026, 11, 5, tzinfo=dt.UTC)
     assert call["modified_source"] == "list"
     assert call["remote_modified"] is None
-    assert call["remote_size"] is None
+
+
+def test_procedencia_sem_data_so_vai_se_for_coleta(tmp_path):
+    client = _HttpSignatureClient()
+    _app(client).download_entry(_entry(modified_source="catalogo"), tmp_path)
+    assert client.calls[-1] == {"source_modified": None, "modified_source": None}
+    # A padrao do fetcher segue a mesma regra.
+    other = _HttpSignatureClient()
+    _app(other, default_modified_source="api").download_entry(_entry(), tmp_path)
+    assert other.calls[-1]["modified_source"] is None
+    # "coleta" explica a ausencia de data, mesmo declarada na entrada.
+    third = _HttpSignatureClient()
+    _app(third).download_entry(_entry(modified_source="coleta"), tmp_path)
+    assert third.calls[-1] == {"source_modified": None, "modified_source": None}
 
 
 def test_entrada_declara_a_procedencia_do_catalogo(tmp_path):
@@ -324,3 +377,124 @@ class TestComCoreReal:
         assert meta is not None
         assert meta.last_modified == "2026-12-06T09:30:00Z"
         assert meta.modified_source == "header"
+
+
+# ---------------------------------------------------------------
+# Procedência da data do plano: só a sonda genérica diz "header"
+# ---------------------------------------------------------------
+
+
+def _head_client(payload: bytes = b"0123456789") -> HttpClient:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "HEAD":
+            return httpx2.Response(
+                200,
+                headers={
+                    "Content-Length": str(len(payload)),
+                    "Last-Modified": "Mon, 01 Jan 2024 10:11:12 GMT",
+                },
+            )
+        return httpx2.Response(200, content=payload)
+
+    return HttpClient(attempts=1, transport=httpx2.MockTransport(handler))
+
+
+def test_check_generico_marca_a_data_do_plano_como_header(tmp_path):
+    app = _app(_head_client())
+    item = app.check_entry(_entry(), tmp_path)
+    assert item.remote_last_modified == "Mon, 01 Jan 2024 10:11:12 GMT"
+    assert item.remote_last_modified_source == "header"
+
+
+def test_check_sem_last_modified_nao_marca_procedencia(tmp_path):
+    client = HttpClient(
+        attempts=1,
+        transport=httpx2.MockTransport(lambda r: httpx2.Response(200)),
+    )
+    item = _app(client).check_entry(_entry(), tmp_path)
+    assert item.remote_last_modified is None
+    assert item.remote_last_modified_source is None
+
+
+def test_procedencia_da_data_do_plano_faz_ida_e_volta():
+    from quantilica.cli.sdk import CheckPlan, CheckPlanItem
+
+    def item(source):
+        return CheckPlanItem(
+            dataset="g",
+            id="x",
+            url="https://e/x",
+            partition=None,
+            local_path="p",
+            remote_etag=None,
+            remote_last_modified="Mon, 01 Jan 2024 00:00:00 GMT",
+            remote_size=None,
+            local_exists=False,
+            action="download",
+            reason="r",
+            entry={"url": "https://e/x"},
+            remote_last_modified_source=source,
+        )
+
+    plan = CheckPlan("f", "o", "t", [item("header"), item(None)])
+    restored = CheckPlan.from_json(plan.to_json())
+    assert [i.remote_last_modified_source for i in restored.items] == ["header", None]
+    # Plano de uma versão anterior (sem a chave) carrega com None.
+    assert "remote_last_modified_source" not in plan.to_dict()["items"][1]
+
+
+@pytest.mark.parametrize(("source", "expected"), [("header", "header"), (None, None)])
+def test_sync_from_plan_so_repassa_a_data_com_procedencia_header(
+    tmp_path, source, expected
+):
+    from typer.testing import CliRunner
+
+    from quantilica.cli.sdk import CheckPlan, CheckPlanItem
+
+    entry = _entry()
+    plan = CheckPlan(
+        "demo-fetcher",
+        str(tmp_path),
+        "2026-12-06T00:00:00Z",
+        [
+            CheckPlanItem(
+                dataset="g",
+                id="g-1",
+                url=entry["url"],
+                partition=None,
+                local_path="p",
+                remote_etag=None,
+                remote_last_modified="Mon, 01 Jan 2024 10:11:12 GMT",
+                remote_size=None,
+                local_exists=False,
+                action="download",
+                reason="not-present",
+                entry=entry,
+                remote_last_modified_source=source,
+            )
+        ],
+    )
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(plan.to_json(), encoding="utf-8")
+    app = _app(
+        HttpClient(
+            attempts=1,
+            transport=httpx2.MockTransport(
+                lambda r: httpx2.Response(200, content=b"a;b\n1;2\n")
+            ),
+        )
+    )
+    result = CliRunner().invoke(
+        app.app, ["sync", "--from-plan", str(plan_file), "-o", str(tmp_path)]
+    )
+    assert result.exit_code == 0, result.output
+    from quantilica.core.manifests import read_sidecar_source_meta
+
+    (written,) = [p for p in tmp_path.rglob("*.csv")]
+    meta = read_sidecar_source_meta(written)
+    assert meta is not None
+    if expected == "header":
+        assert meta.last_modified == "2024-01-01T10:11:12Z"
+        assert meta.modified_source == "header"
+    else:
+        assert meta.last_modified is None
