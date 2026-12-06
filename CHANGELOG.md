@@ -7,6 +7,11 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+### Adicionado
+
+- **Metadados da origem no sidecar (`FetcherApp`).** O `sync` repassa ao `download_with_manifest` o que já sabe da origem do arquivo: `entry["remote_modified"]` e `entry["remote_size"]` (listagem ou catálogo; a procedência vem de `entry["modified_source"]`, `"list"` se ausente) e a data do HEAD do plano do `check` (`modified_source="header"`, que vence a da entrada). O `FtpClient` as recebe como `remote_modified`/`remote_size`; o `HttpClient`, como `source_modified`. O `Last-Modified` ou o `MDTM` do servidor continua valendo mais. Só é repassado o que o cliente aceita, então um core mais antigo segue funcionando.
+- **`default_modified_source`** (parâmetro do `FetcherApp` ou atributo de classe): procedência da data de origem quando não há data nenhuma, por exemplo `"coleta"` para a fonte que não informa nada. `_download_file` ganha os parâmetros opcionais `source_modified`, `modified_source` e `remote_size`.
+
 ## [0.33.0] - 2026-12-05
 
 ### Adicionado

@@ -252,6 +252,45 @@ def _parse_head_date(value: str | None) -> dt.date | None:
     return None
 
 
+def _parse_head_datetime(value: str | None) -> dt.datetime | None:
+    """Parse an HTTP ``Last-Modified`` into an aware UTC datetime, or None."""
+    if not value:
+        return None
+    with contextlib.suppress(Exception):
+        parsed = email.utils.parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.UTC)
+        return parsed.astimezone(dt.UTC)
+    return None
+
+
+def _coerce_source_datetime(value: Any) -> dt.datetime | None:
+    """Turn a date a catalogue entry carries into an aware UTC datetime.
+
+    Accepts ``datetime`` (naive is taken as UTC), ``date`` (midnight UTC), an
+    ISO 8601 string (``Z`` or offset) or an HTTP-date. Anything else, or an
+    unparseable text, is ``None``: the date is optional metadata and a bad
+    value must never stop a download.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, dt.datetime):
+        parsed = value
+    elif isinstance(value, dt.date):
+        parsed = dt.datetime(value.year, value.month, value.day)
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return _parse_head_datetime(text)
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed.astimezone(dt.UTC)
+
+
 def _short_remote(item: CheckPlanItem) -> str:
     """Compact remote description for table display (narrow terminals)."""
     date = _parse_head_date(item.remote_last_modified)
@@ -728,6 +767,11 @@ class FetcherApp:
             as do cliente.
         probe_retry_delay: Teto, em segundos, da espera-base entre tentativas do
             HEAD de frescor. ``None`` mantém a do cliente.
+        default_modified_source: Procedência da data de origem gravada no
+            ``source_meta`` do sidecar quando não há data nenhuma (nem o
+            ``Last-Modified`` do servidor, nem a do catálogo ou a do plano):
+            tipicamente ``"coleta"``, para a fonte que não informa nada. Uma
+            data conhecida mantém a sua própria procedência.
         probe_fail_fast_on_connect: Se ``True``, um HEAD que não consegue
             CONECTAR (``ConnectTimeout``/``ConnectError`` depois de esgotadas as
             tentativas) significa fonte fora do ar: só o ``check`` age assim (no
@@ -775,6 +819,12 @@ class FetcherApp:
     # ``None`` se ainda não rodou ou se o fetcher substituiu o método.
     last_download_stats: DownloadStats | None = None
 
+    # Procedência da data de origem quando nem o servidor nem o catálogo dão
+    # uma (ver ``ModifiedSource`` no core): um fetcher cuja fonte não informa
+    # nada declara ``"coleta"`` e o sidecar registra o motivo da ausência de
+    # data. Também pode ser passado no construtor (``default_modified_source``).
+    default_modified_source: str | None = None
+
     def __init__(
         self,
         name: str,
@@ -797,6 +847,7 @@ class FetcherApp:
         probe_retry_delay: float | None = None,
         probe_fail_fast_on_connect: bool = False,
         probe_use_range: bool = True,
+        default_modified_source: str | None = None,
     ):
         if probe_timeout is not None and probe_timeout <= 0:
             raise ValueError("probe_timeout deve ser positivo")
@@ -825,6 +876,8 @@ class FetcherApp:
         self.probe_retry_delay = probe_retry_delay
         self.probe_fail_fast_on_connect = probe_fail_fast_on_connect
         self.probe_use_range = probe_use_range
+        if default_modified_source is not None:
+            self.default_modified_source = default_modified_source
         # Memória de host do ``check`` (``probe_fail_fast_on_connect``): ver
         # ``_registro_host``. Só vale dentro de um ``check_datasets``.
         self._hosts_check: dict[str, _HostCheck] = {}
@@ -835,6 +888,7 @@ class FetcherApp:
         self._check_clients: list[HttpClient] = []
         self._check_clients_lock = threading.Lock()
         self._plan_head_dates: dict[str, dt.date] | None = None
+        self._plan_head_times: dict[str, dt.datetime] | None = None
         self._clock: Callable[[], float] = time.monotonic
         self.all_group_keys = list(self.groups.keys())
         self.all_keys = self.all_group_keys + list(self.aliases.keys())
@@ -1769,7 +1823,19 @@ class FetcherApp:
         force: bool = False,
         dataset_id: str | None = None,
         expected_format: str | None = None,
+        source_modified: dt.datetime | None = None,
+        modified_source: str | None = None,
+        remote_size: int | None = None,
     ) -> Path:
+        """Baixa ``url`` em ``output`` com o ``download_with_manifest`` do cliente.
+
+        ``source_modified``/``modified_source``/``remote_size`` são o que o
+        chamador já sabe da origem (catálogo, listagem, HEAD do plano) e vão ao
+        sidecar (``source_meta``); só são repassados se o cliente aceita o
+        parâmetro, e o que o servidor responde na hora (``Last-Modified``,
+        ``MDTM``) continua valendo mais que a data do chamador. Sem data
+        nenhuma, vale ``default_modified_source`` (ex.: ``"coleta"``).
+        """
         if dataset_id:
             resolved_dataset_id = dataset_id
         elif (
@@ -1809,6 +1875,20 @@ class FetcherApp:
         )
         if fmt and self._client_accepts("expected_format"):
             extra["expected_format"] = fmt
+        origin = modified_source
+        if source_modified is None and origin is None:
+            origin = self.default_modified_source
+        if source_modified is not None:
+            if self._client_accepts("remote_modified"):
+                # Cliente de listagem (FtpClient): é a data da listagem do
+                # chamador (UTC); o MDTM do servidor ainda vence na gravação.
+                extra["remote_modified"] = source_modified
+            elif self._client_accepts("source_modified"):
+                extra["source_modified"] = source_modified
+        if origin is not None and self._client_accepts("modified_source"):
+            extra["modified_source"] = origin
+        if remote_size is not None and self._client_accepts("remote_size"):
+            extra["remote_size"] = remote_size
         return self.client.download_with_manifest(
             url,
             output,
@@ -1818,6 +1898,51 @@ class FetcherApp:
             progress=progress,
             **extra,
         )
+
+    def _source_origin_kwargs(self, entry: dict[str, Any], url: str) -> dict[str, Any]:
+        """O que o plano e a entrada já sabem da origem de ``url``.
+
+        Devolve ``source_modified``, ``modified_source`` e ``remote_size`` (os
+        que houver) para o ``_download_file``, só se ele os aceita (um
+        ``_download_file`` sobrescrito por um fetcher antigo não os recebe).
+
+        Data: ``entry["remote_modified"]`` (listagem ou catálogo; a
+        procedência é ``entry["modified_source"]``, ``"list"`` se ausente); a
+        data do HEAD do ``check`` no plano (``"header"``) vence a da entrada,
+        por ser a do próprio servidor. O tamanho
+        é ``entry["remote_size"]``. Valor ilegível é ignorado.
+        """
+        found: dict[str, Any] = {}
+        declared = entry.get("modified_source")
+        declared_source = str(declared) if declared else None
+        plan_times = self._plan_head_times
+        plan_time = (
+            plan_times.get(url)
+            if plan_times is not None and not self._is_remote_only()
+            else None
+        )
+        entry_date = _coerce_source_datetime(entry.get("remote_modified"))
+        if plan_time is not None:
+            # O HEAD do ``check`` é o servidor falando: vence a data do catálogo.
+            found["source_modified"] = plan_time
+            found["modified_source"] = "header"
+        elif entry_date is not None:
+            found["source_modified"] = entry_date
+            found["modified_source"] = declared_source or "list"
+        elif declared_source:
+            found["modified_source"] = declared_source
+        size = entry.get("remote_size")
+        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+            found["remote_size"] = size
+        if not found:
+            return {}
+        try:
+            params = inspect.signature(self._download_file).parameters
+        except (ValueError, TypeError):
+            return found
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return found
+        return {k: v for k, v in found.items() if k in params}
 
     def _client_accepts(self, kwarg: str) -> bool:
         """Tell whether ``client.download_with_manifest`` takes ``kwarg``.
@@ -1907,6 +2032,7 @@ class FetcherApp:
                 dl_kwargs: dict[str, Any] = {"progress": progress}
                 if force:
                     dl_kwargs["force"] = True
+                dl_kwargs.update(self._source_origin_kwargs(entry, url))
                 if entry_dataset_id is not None:
                     try:
                         sig = inspect.signature(self._download_file)
@@ -2547,6 +2673,7 @@ class FetcherApp:
         listing_errors: list[tuple[str, str]] = []
 
         plan_head_dates: dict[str, dt.date] | None = None
+        plan_head_times: dict[str, dt.datetime] | None = None
         if from_plan is not None:
             try:
                 plan = CheckPlan.from_json(from_plan.read_text(encoding="utf-8"))
@@ -2568,6 +2695,7 @@ class FetcherApp:
                 raise typer.Exit(1)
             entries = []
             plan_head_dates = {}
+            plan_head_times = {}
             for item in plan.items:
                 if item.action != "download":
                     continue
@@ -2579,6 +2707,12 @@ class FetcherApp:
                     entry_url = str(item.entry.get("url") or "")
                     if entry_url:
                         plan_head_dates[entry_url] = parsed_lm
+                    parsed_time = _parse_head_datetime(item.remote_last_modified)
+                    if parsed_time is not None:
+                        if item.url:
+                            plan_head_times[item.url] = parsed_time
+                        if entry_url:
+                            plan_head_times[entry_url] = parsed_time
             listing_errors = plan_listing_errors(plan)
             console.print(
                 f"[dim]Plano {from_plan}: {len(entries)} entrada(s) "
@@ -2628,6 +2762,7 @@ class FetcherApp:
             return
 
         self._plan_head_dates = plan_head_dates
+        self._plan_head_times = plan_head_times
         try:
             if force:
                 downloaded, total, errors = self.download_datasets(
@@ -2639,6 +2774,7 @@ class FetcherApp:
                 )
         finally:
             self._plan_head_dates = None
+            self._plan_head_times = None
         if listing_errors:
             total += len(listing_errors)
             errors = [*errors, *listing_errors]
