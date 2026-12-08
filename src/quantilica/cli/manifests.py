@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -42,6 +42,11 @@ _CADENCE = {
     "quarterly": timedelta(days=92),
     "yearly": timedelta(days=366),
 }
+# ``weekdays`` (coleta a cada dia útil) não tem prazo em dias corridos: a idade
+# é contada em dias úteis (ver ``_business_days_elapsed``).
+_WEEKDAYS = "weekdays"
+# ``irregular`` declara que não há periodicidade fixa: nunca fica atrasado.
+_NO_DEADLINE = frozenset({"irregular"})
 # Quanto a coleta pode passar da cadência antes de ser considerada atrasada.
 _STALE_GRACE = 1.5
 
@@ -318,6 +323,20 @@ def _expected_cadence(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _business_days_elapsed(start: date, end: date) -> int:
+    """Count the Monday-to-Friday days after ``start`` up to ``end`` (inclusive).
+
+    A Friday collection seen on Sunday has 0 elapsed business days; seen on
+    Monday, 1. Holidays are not modelled.
+    """
+    days = (end - start).days
+    return sum(
+        1
+        for offset in range(1, days + 1)
+        if (start + timedelta(days=offset)).weekday() < 5
+    )
+
+
 def _staleness(
     entries: list[tuple[datetime | None, dict[str, Any]]],
     latest: datetime,
@@ -325,13 +344,22 @@ def _staleness(
 ) -> str:
     """Classify a dataset as fresh/stale when an expected cadence is known."""
     cadence: timedelta | None = None
+    name: str | None = None
     for dt, data in entries:
         if dt == latest:
             name = _expected_cadence(data)
             cadence = _CADENCE.get(str(name)) if name else None
             break
 
+    if name == _WEEKDAYS:
+        # Same grace as ``daily`` (1.5 days), counted in business days: late
+        # from the second missed business day, never because of a weekend.
+        elapsed = _business_days_elapsed(latest.date(), (latest + age).date())
+        if elapsed > _STALE_GRACE:
+            return "[red]atrasado[/red]"
+        return "[green]em dia[/green]"
     if cadence is None:
+        # Absent, ``irregular`` (no deadline by declaration) or unknown: no verdict.
         return "[dim]—[/dim]"
     if age > cadence * _STALE_GRACE:
         return "[red]atrasado[/red]"

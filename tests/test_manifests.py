@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -10,7 +10,15 @@ from quantilica.core.dates import isoformat_utc, utc_now
 from quantilica.core.manifests import DownloadManifest, SourceMetadata
 from typer.testing import CliRunner
 
-from quantilica.cli.manifests import app, iter_manifests, parse_since
+from quantilica.cli.manifests import (
+    _CADENCE,
+    _NO_DEADLINE,
+    _WEEKDAYS,
+    _staleness,
+    app,
+    iter_manifests,
+    parse_since,
+)
 
 runner = CliRunner()
 
@@ -178,3 +186,97 @@ def test_status_flags_stale_by_source_meta_cadence(tmp_path: Path):
     result = runner.invoke(app, ["status", "-r", str(tmp_path)])
     assert result.exit_code == 0
     assert "atrasado" in result.stdout
+
+
+# --- cadências: weekdays e irregular ----------------------------------------
+
+
+def _verdict(cadence: str | None, collected: datetime, seen: datetime) -> str:
+    data = {"metadata": {"expected_cadence": cadence}} if cadence else {}
+    return _staleness([(collected, data)], collected, seen - collected)
+
+
+# 2026-12-04 é sexta-feira.
+FRIDAY = datetime(2026, 12, 4, 20, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("seen", "late"),
+    [
+        (datetime(2026, 12, 5, 12, 0, tzinfo=UTC), False),  # sábado
+        (datetime(2026, 12, 6, 23, 59, tzinfo=UTC), False),  # domingo
+        (datetime(2026, 12, 7, 9, 0, tzinfo=UTC), False),  # segunda
+        (datetime(2026, 12, 8, 9, 0, tzinfo=UTC), True),  # terça: faltou segunda
+        (datetime(2026, 12, 14, 9, 0, tzinfo=UTC), True),
+    ],
+)
+def test_weekdays_age_is_counted_in_business_days(seen: datetime, late: bool):
+    verdict = _verdict("weekdays", FRIDAY, seen)
+    assert ("atrasado" in verdict) is late
+    assert ("em dia" in verdict) is not late
+
+
+def test_weekdays_collected_on_a_weekend_is_not_late_on_monday():
+    saturday = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    assert "em dia" in _verdict(
+        "weekdays", saturday, datetime(2026, 12, 7, 9, tzinfo=UTC)
+    )
+
+
+def test_daily_still_counts_calendar_days():
+    # A mesma sexta vista no domingo à noite já passa de 1,5 dia corrido.
+    assert "atrasado" in _verdict(
+        "daily", FRIDAY, datetime(2026, 12, 6, 23, tzinfo=UTC)
+    )
+
+
+def test_irregular_is_never_late_and_shows_the_absent_cadence_marker():
+    ancient = datetime(2020, 1, 1, tzinfo=UTC)
+    now = datetime(2026, 12, 8, tzinfo=UTC)
+    assert _verdict("irregular", ancient, now) == _verdict(None, ancient, now)
+    assert "atrasado" not in _verdict("irregular", ancient, now)
+
+
+def test_status_cli_weekdays_and_irregular(tmp_path: Path):
+    old = isoformat_utc(utc_now() - timedelta(days=60))
+    write_manifest(
+        tmp_path,
+        "a.xlsx",
+        dataset_id="uteis",
+        fetched_at=old,
+        metadata={"expected_cadence": "weekdays"},
+    )
+    write_manifest(
+        tmp_path,
+        "b.xlsx",
+        dataset_id="avulso",
+        fetched_at=old,
+        metadata={"expected_cadence": "irregular"},
+    )
+    result = runner.invoke(app, ["status", "-r", str(tmp_path)])
+    assert result.exit_code == 0
+    lines = {ln for ln in result.stdout.splitlines() if "uteis" in ln or "avulso" in ln}
+    assert any("uteis" in ln and "atrasado" in ln for ln in lines)
+    assert any("avulso" in ln and "atrasado" not in ln for ln in lines)
+
+
+def test_every_registry_cadence_is_known_here():
+    registry = pytest.importorskip("quantilica.core.registry")
+    cadencias = getattr(registry, "CADENCIAS", None)
+    if cadencias is None:
+        pytest.skip("quantilica-core instalado sem CADENCIAS")
+    known = set(_CADENCE) | _NO_DEADLINE | {_WEEKDAYS}
+    assert set(cadencias) <= known, set(cadencias) - known
+
+
+def test_known_cadences_literal_list():
+    known = set(_CADENCE) | _NO_DEADLINE | {_WEEKDAYS}
+    assert known == {
+        "daily",
+        "weekdays",
+        "weekly",
+        "monthly",
+        "quarterly",
+        "yearly",
+        "irregular",
+    }

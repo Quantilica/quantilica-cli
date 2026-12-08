@@ -5,6 +5,12 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Unreleased]
+
+### Corrigido
+
+- **`quantilica manifests status`: cadências `weekdays` e `irregular`.** `weekdays` (coleta a cada dia útil) passa a contar a idade em dias úteis, com a mesma tolerância de `daily` (1,5): uma coleta de sexta vista no fim de semana ou na segunda não é atraso; só a partir da segunda falta útil. `irregular` (sem periodicidade fixa) nunca fica "atrasado" e mostra o mesmo traço da cadência ausente. Um teste garante que todo valor de `CADENCIAS` do registro do core é conhecido pelo comando.
+
 ## [0.34.0] - 2026-12-06
 
 ### Adicionado
