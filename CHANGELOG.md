@@ -9,6 +9,8 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Corrigido
 
+- **Pisos das dependências por versão do Python.** `pyarrow>=15.0.0` não tem roda para o Python 3.13 (a primeira é a 18.0.0; para o 3.14, a 22.0.0) e `pyyaml>=6.0` não tem roda para o 3.12 (6.0.1; 6.0.2 para o 3.13 e 6.0.3 para o 3.14): em instalação no piso o `uv` tentava compilar e falhava. O extra `lake` e o grupo `dev` passam a declarar o piso de cada Python com marcadores de ambiente.
+- **Pisos que a suíte não suportava.** `typer>=0.15.0` sobe para `>=0.16.0`: as versões 0.15.0 a 0.15.3 quebram com o Click 8.2 ou mais novo (`make_metavar() missing ... 'ctx'`) e a 0.15.4 limita o Click a menos de 8.2. `quantilica-core>=0.25.0` sobe para `>=0.29.0` (também no extra `docs`): o repasse da data de origem ao sidecar usa o que o core só traz a partir dessa versão (`read_sidecar_source_meta`, `source_modified` e `modified_source`). `polars>=1.0` no grupo `dev` sobe para `>=1.30.0` (a gravação de Parquet com `metadata=` que os testes do lake exercitam só existe a partir daí). A suíte (572 testes) passa nos pisos em 3.12, 3.13 e 3.14. O workflow de testes ganha o job do piso (`piso: informative`).
 - **`quantilica manifests status`: cadências `weekdays` e `irregular`.** `weekdays` (coleta a cada dia útil) passa a contar a idade em dias úteis, com a mesma tolerância de `daily` (1,5): uma coleta de sexta vista no fim de semana ou na segunda não é atraso; só a partir da segunda falta útil. `irregular` (sem periodicidade fixa) nunca fica "atrasado" e mostra o mesmo traço da cadência ausente. Um teste garante que todo valor de `CADENCIAS` do registro do core é conhecido pelo comando.
 
 ## [0.34.0] - 2026-12-06

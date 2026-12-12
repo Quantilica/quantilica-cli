@@ -20,22 +20,40 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "quantilica-core>=0.25.0",
+    "quantilica-core>=0.29.0",
     "rich>=13.0.0",
-    "typer>=0.15.0",
+    "typer>=0.16.0",
 ]
 
 [project.optional-dependencies]
-# Motor de `quantilica lake build` e `quantilica lake audit`.
-lake = ["quantilica-analytics>=0.18.0", "pyarrow>=15.0.0"]
+# Motor de `quantilica lake build` e `quantilica lake audit`. Pisos por versão do
+# Python: o piso de cada pacote com extensão nativa é a primeira versão com roda
+# publicada para aquele Python (sem roda, o instalador tenta compilar e falha).
+lake = [
+    "quantilica-analytics>=0.18.0",
+    "pyarrow>=15.0.0",
+    "pyarrow>=18.0.0; python_version >= '3.13'",
+    "pyarrow>=22.0.0; python_version >= '3.14'",
+]
 # `quantilica docs`: verificação da documentação dos dados dos fetchers.
-docs = ["quantilica-core[docs]>=0.25.0"]
+docs = ["quantilica-core[docs]>=0.29.0"]
 
 [project.scripts]
 quantilica = "quantilica.cli.cli:main"
 
 [dependency-groups]
-dev = ["ruff>=0.9.0", "pyright>=1.1.380", "pytest>=8.0.0", "pyarrow>=15.0.0", "pyyaml>=6.0", "polars>=1.0"]
+dev = [
+    "ruff>=0.9.0",
+    "pyright>=1.1.380",
+    "pytest>=8.0.0",
+    "pyarrow>=15.0.0",
+    "pyarrow>=18.0.0; python_version >= '3.13'",
+    "pyarrow>=22.0.0; python_version >= '3.14'",
+    "pyyaml>=6.0.1",
+    "pyyaml>=6.0.2; python_version >= '3.13'",
+    "pyyaml>=6.0.3; python_version >= '3.14'",
+    "polars>=1.30.0",
+]
 
 # Os fetchers são instalados independentemente pelo usuário — quantilica-cli
 # os descobre via entry points (grupo "quantilica.fetchers") sem dependência direta.
