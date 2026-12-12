@@ -30,7 +30,7 @@ dependencies = [
 # Python: o piso de cada pacote com extensão nativa é a primeira versão com roda
 # publicada para aquele Python (sem roda, o instalador tenta compilar e falha).
 lake = [
-    "quantilica-analytics>=0.18.0",
+    "quantilica-analytics>=0.18.2",
     "pyarrow>=15.0.0",
     "pyarrow>=18.0.0; python_version >= '3.13'",
     "pyarrow>=22.0.0; python_version >= '3.14'",
