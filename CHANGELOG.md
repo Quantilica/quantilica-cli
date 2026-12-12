@@ -7,6 +7,8 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-12
+
 ### Corrigido
 
 - **Piso de `quantilica-analytics` no extra `lake`.** Sobe de `>=0.18.0` para `>=0.18.2`, que declara `polars>=1.30.0` e `duckdb>=2.0.0`; com os pisos da 0.18.0 o extra instalava versões em que a gravação do Parquet e a suíte falham.
