@@ -83,6 +83,9 @@ class _UnsizedClient:
         (True, None),
         (12.5, None),
         ("12.5", None),
+        ("²", None),
+        ("٣", None),
+        ("１２", None),
         ("", None),
         ("abc", None),
         (None, None),
@@ -204,3 +207,85 @@ class _Chunked(httpx2.AsyncByteStream, httpx2.SyncByteStream):
         half = len(self.body) // 2
         yield self.body[:half]
         yield self.body[half:]
+
+
+def _head_app(headers: dict[str, str]) -> FetcherApp:
+    """App cujo HEAD devolve ``headers`` (e nenhum ``Last-Modified``)."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, headers=headers)
+
+    return _app(HttpClient(attempts=1, transport=httpx2.MockTransport(handler)))
+
+
+def _local(app: FetcherApp, tmp_path: Path, entry: dict[str, Any], size: int) -> None:
+    local = app.path_builder(tmp_path, entry, None)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_bytes(b"x" * size)
+
+
+class TestCheckComTamanhoDoCatalogo:
+    """``check_entry``: o tamanho do catálogo entra no julgamento do local."""
+
+    def test_local_menor_que_o_catalogo_e_baixado(self, tmp_path: Path):
+        entry = _entry(remote_size=100)
+        app = _head_app({})
+        _local(app, tmp_path, entry, 40)
+        item = app.check_entry(entry, tmp_path)
+        assert item.action == "download"
+        assert item.reason == "remote-newer"
+
+    def test_local_igual_ou_maior_fica_fresco(self, tmp_path: Path):
+        entry = _entry(remote_size=100)
+        app = _head_app({})
+        _local(app, tmp_path, entry, 100)
+        assert app.check_entry(entry, tmp_path).action == "skip-up-to-date"
+        _local(app, tmp_path, entry, 150)
+        assert app.check_entry(entry, tmp_path).action == "skip-up-to-date"
+
+    def test_sem_tamanho_no_catalogo_nada_muda(self, tmp_path: Path):
+        entry = _entry()
+        app = _head_app({})
+        _local(app, tmp_path, entry, 40)
+        assert app.check_entry(entry, tmp_path).action == "skip-up-to-date"
+
+    def test_content_length_do_head_vale_mais_que_o_catalogo(self, tmp_path: Path):
+        entry = _entry(remote_size=100)
+        app = _head_app({"Content-Length": "40"})
+        _local(app, tmp_path, entry, 40)
+        # O catálogo (100) seria "menor"; o servidor diz 40: em dia.
+        assert app.check_entry(entry, tmp_path).action == "skip-up-to-date"
+
+    def test_etag_com_tamanho_vale_mais_que_o_catalogo(self, tmp_path: Path):
+        entry = _entry(remote_size=100)
+        app = _head_app({"ETag": '"1793725707.93-40"'})
+        _local(app, tmp_path, entry, 40)
+        assert app.check_entry(entry, tmp_path).action == "skip-up-to-date"
+
+
+def test_download_file_sobrescrito_estilo_antt_nao_passa_duas_vezes(tmp_path):
+    """``_download_file(self, url, output, *args, **kwargs)`` que põe o seu."""
+    import functools
+
+    client = _SizedClient()
+    seen: list[Any] = []
+
+    class Plugin(FetcherApp):
+        @functools.wraps(FetcherApp._download_file, assigned=(), updated=())
+        def _download_file(self, url, output, *args, **kwargs):
+            seen.append(kwargs.get("expected_size"))
+            kwargs.pop("expected_size", None)
+            return FetcherApp._download_file(
+                self, url, output, *args, expected_size=777, **kwargs
+            )
+
+    app = Plugin(
+        name="demo-fetcher",
+        groups_dict=GROUPS,
+        aliases_dict={},
+        list_datasets=lambda group: [],
+        client=client,  # type: ignore[arg-type]
+    )
+    app.download_entry(_entry(remote_size=123), tmp_path)
+    assert seen == [123]
+    assert [c["expected_size"] for c in client.calls] == [777]

@@ -275,8 +275,11 @@ def _catalog_size(entry: dict[str, Any]) -> int | None:
     raw = entry.get("remote_size")
     if isinstance(raw, bool):
         return None
-    if isinstance(raw, str) and raw.strip().isdigit():
-        raw = int(raw.strip())
+    if isinstance(raw, str):
+        text = raw.strip()
+        # Só dígitos ASCII: ``"²".isdigit()`` é verdadeiro e ``int("²")`` falha.
+        if text.isascii() and text.isdecimal():
+            raw = int(text)
     if isinstance(raw, int) and raw > 0:
         return raw
     return None
@@ -1867,8 +1870,8 @@ class FetcherApp:
         arquivo (``entry["remote_size"]``, ver :func:`_catalog_size`). Vai ao
         cliente HTTP do core, que só o usa quando o servidor não declara o
         tamanho (``Content-Length`` e ``Content-Range`` valem mais): um
-        download menor que ele é recusado e o arquivo local de outro tamanho
-        é baixado de novo. Só é repassado se positivo e se o cliente aceita o
+        download menor que ele é recusado e o arquivo local menor que ele
+        (cópia truncada) é baixado de novo. Só é repassado se positivo e se o cliente aceita o
         parâmetro (o ``FtpClient`` e um core anterior à 0.34 não aceitam).
 
         ``source_modified``/``modified_source`` são o que o chamador já sabe da
@@ -2391,7 +2394,12 @@ class FetcherApp:
         local = self.path_builder(output_dir, entry, last_modified)
         sidecar = manifest_sidecar_path(local)
         exists = local.exists() or sidecar.exists()
-        if exists and not is_remote_more_recent(head, local):
+        # O tamanho do catálogo só conta se o HEAD não declara tamanho nenhum
+        # (``Content-Length`` ou ``ETag`` com tamanho) e só dá por defasado o
+        # arquivo local MENOR que ele (cópia truncada).
+        if exists and not is_remote_more_recent(
+            head, local, expected_size=_catalog_size(entry)
+        ):
             if local.exists():
                 action, reason = "skip-up-to-date", "local-fresh"
             else:
