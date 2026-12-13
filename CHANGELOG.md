@@ -7,6 +7,8 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-13
+
 ### Adicionado
 
 - **`remote_size` da entrada vai ao cliente HTTP como `expected_size`.** O `download_entry` repassa ao `download_with_manifest` o tamanho em bytes que o catálogo declara na entrada (`entry["remote_size"]`), para que um download truncado seja detectado e refeito: sem `Content-Length`, o cliente do core (0.34 ou mais novo) recusa o download menor que esse tamanho e baixa de novo o arquivo local menor que ele (o maior nunca é tido por defasado, pois o catálogo pode estar desatualizado); o `check` aplica o mesmo critério ao julgar o arquivo local, então um arquivo truncado deixa de aparecer como `skip-up-to-date` no plano; quando o servidor declara o próprio tamanho, ele vale mais. Só vale um inteiro positivo (ou o texto de um), só na URL principal da entrada (não nas `fallback_urls`) e só se o cliente e o `_download_file` aceitam o parâmetro (o `FtpClient` não aceita); sem tamanho, nada muda. `_download_file` ganha o parâmetro opcional `expected_size`.
