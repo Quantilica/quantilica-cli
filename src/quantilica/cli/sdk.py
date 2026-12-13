@@ -264,6 +264,24 @@ def _parse_head_datetime(value: str | None) -> dt.datetime | None:
     return None
 
 
+def _catalog_size(entry: dict[str, Any]) -> int | None:
+    """Tamanho em bytes que o catálogo declara em ``entry["remote_size"]``.
+
+    Só vale um inteiro positivo (ou o texto de um, como vem de um JSON de
+    catálogo): zero, negativo, booleano, fração ou texto ilegível viram
+    ``None``, porque um tamanho duvidoso faria o cliente recusar um download
+    íntegro. É o tamanho que o catálogo afirma, nunca uma estimativa.
+    """
+    raw = entry.get("remote_size")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and raw.strip().isdigit():
+        raw = int(raw.strip())
+    if isinstance(raw, int) and raw > 0:
+        return raw
+    return None
+
+
 def _coerce_source_datetime(value: Any) -> dt.datetime | None:
     """Turn a date a catalogue entry carries into an aware UTC datetime.
 
@@ -1841,8 +1859,17 @@ class FetcherApp:
         expected_format: str | None = None,
         source_modified: dt.datetime | None = None,
         modified_source: str | None = None,
+        expected_size: int | None = None,
     ) -> Path:
         """Baixa ``url`` em ``output`` com o ``download_with_manifest`` do cliente.
+
+        ``expected_size`` é o tamanho em bytes que o catálogo conhece do
+        arquivo (``entry["remote_size"]``, ver :func:`_catalog_size`). Vai ao
+        cliente HTTP do core, que só o usa quando o servidor não declara o
+        tamanho (``Content-Length`` e ``Content-Range`` valem mais): um
+        download menor que ele é recusado e o arquivo local de outro tamanho
+        é baixado de novo. Só é repassado se positivo e se o cliente aceita o
+        parâmetro (o ``FtpClient`` e um core anterior à 0.34 não aceitam).
 
         ``source_modified``/``modified_source`` são o que o chamador já sabe da
         origem (catálogo, listagem, HEAD do plano) e vão ao sidecar
@@ -1910,6 +1937,13 @@ class FetcherApp:
                 origin = None
         if origin is not None and self._client_accepts("modified_source"):
             extra["modified_source"] = origin
+        if (
+            expected_size is not None
+            and not isinstance(expected_size, bool)
+            and expected_size > 0
+            and self._client_accepts("expected_size")
+        ):
+            extra["expected_size"] = int(expected_size)
         return self.client.download_with_manifest(
             url,
             output,
@@ -1936,7 +1970,9 @@ class FetcherApp:
         * ``remote_modified``: a data da listagem. Sem ``modified_source``
           declarado, a procedência é ``"list"`` se o cliente é um
           ``FtpClient`` e ``"catalogo"`` nos demais.
-        * ``remote_size``: ignorado (só serviria à dica de frescor do FTP).
+        * ``remote_size``: ignorado aqui (não é metadado de origem nem serve à
+          dica de frescor do FTP); o tamanho vai ao cliente como
+          ``expected_size`` por ``download_entry``.
 
         A data do HEAD do plano vale ``"header"``, e vence a da entrada, por
         ser a do servidor, mas só quando o plano diz que ela veio do
@@ -2075,6 +2111,20 @@ class FetcherApp:
                             dl_kwargs["dataset_id"] = entry_dataset_id
                     except (ValueError, TypeError):
                         dl_kwargs["dataset_id"] = entry_dataset_id
+                # O tamanho do catálogo é o da URL principal; as de reserva
+                # (``fallback_urls``) podem ser outro arquivo.
+                catalog_size = _catalog_size(entry) if url == entry["url"] else None
+                if catalog_size is not None:
+                    try:
+                        sig = inspect.signature(self._download_file)
+                        if any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            or p.name == "expected_size"
+                            for p in sig.parameters.values()
+                        ):
+                            dl_kwargs["expected_size"] = catalog_size
+                    except (ValueError, TypeError):
+                        dl_kwargs["expected_size"] = catalog_size
                 entry_format = entry.get("expected_format")
                 if entry_format is not None:
                     try:

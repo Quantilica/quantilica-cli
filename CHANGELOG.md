@@ -7,6 +7,14 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Adicionado
+
+- **`remote_size` da entrada vai ao cliente HTTP como `expected_size`.** O `download_entry` repassa ao `download_with_manifest` o tamanho em bytes que o catálogo declara na entrada (`entry["remote_size"]`), para que um download truncado seja detectado e refeito: sem `Content-Length`, o cliente do core (0.34 ou mais novo) recusa o arquivo menor que esse tamanho e baixa de novo o arquivo local de tamanho diferente; quando o servidor declara o próprio tamanho, ele vale mais. Só vale um inteiro positivo (ou o texto de um), só na URL principal da entrada (não nas `fallback_urls`) e só se o cliente e o `_download_file` aceitam o parâmetro (o `FtpClient` não aceita); sem tamanho, nada muda. `_download_file` ganha o parâmetro opcional `expected_size`.
+
+### Alterado
+
+- **Piso de `quantilica-core` sobe para `>=0.34.0`** (também no extra `docs`), versão que traz o `expected_size`.
+
 ## [0.34.1] - 2026-12-12
 
 ### Corrigido
