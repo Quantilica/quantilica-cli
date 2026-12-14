@@ -67,7 +67,7 @@ def test_health_table_all_ok() -> None:
 
 def test_health_table_with_failure() -> None:
     statuses = _all_ok()
-    statuses["https://balanca.economia.gov.br"] = 500
+    statuses["https://balanca.mdic.gov.br/balanca/bd/"] = 500
     with _patch_client(statuses):
         result = runner.invoke(app, ["health"])
     assert result.exit_code == 0
@@ -116,7 +116,7 @@ def test_health_json_all_ok() -> None:
 
 def test_health_json_degraded() -> None:
     statuses = _all_ok()
-    statuses["https://balanca.economia.gov.br"] = 503
+    statuses["https://balanca.mdic.gov.br/balanca/bd/"] = 503
     with _patch_client(statuses):
         result = runner.invoke(app, ["health", "--json"])
     assert result.exit_code == 0
@@ -161,7 +161,7 @@ def test_health_fail_fast_exit_code_ok() -> None:
 
 def test_health_fail_fast_exit_code_on_failure() -> None:
     statuses = _all_ok()
-    statuses["https://balanca.economia.gov.br"] = 500
+    statuses["https://balanca.mdic.gov.br/balanca/bd/"] = 500
     with _patch_client(statuses):
         result = runner.invoke(app, ["health", "--fail-fast"])
     assert result.exit_code == 1
