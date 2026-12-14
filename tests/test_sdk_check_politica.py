@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import json
 from pathlib import Path
 
 import httpx2
@@ -364,3 +365,109 @@ def test_current_local_version_nao_confunde_extensoes_empilhadas(tmp_path: Path)
         _current_local_version(tmp_path / "exp" / "a@20261201.csv.zip")
         == tmp_path / "exp" / "a@20261102.csv.zip"
     )
+
+
+# -- Comparação por chave respeita Last-Modified e ETag do Range --------------
+
+
+def _range_405(headers: dict[str, str]):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "HEAD":
+            return httpx2.Response(405)
+        return httpx2.Response(
+            206, headers={"Content-Range": "bytes 0-0/4", **headers}, content=b"a"
+        )
+
+    return handler
+
+
+def _vigente(tmp_path: Path, etag: str | None = None) -> Path:
+    arquivo = _touch(tmp_path / "exp" / "exp-anual_2023@20261101.csv", b"a,b\n")
+    if etag is not None:
+        Path(f"{arquivo}.manifest.json").write_text(
+            json.dumps({"size_bytes": 4, "source_meta": {"etag": etag}}),
+            encoding="utf-8",
+        )
+    return arquivo
+
+
+@pytest.mark.parametrize(
+    ("last_modified", "acao", "motivo", "sufixo"),
+    [
+        ("Thu, 10 Dec 2026 10:00:00 GMT", "download", "range-probe", "@20261210.csv"),
+        (
+            "Sun, 01 Nov 2026 10:00:00 GMT",
+            "skip-up-to-date",
+            "size-match-range-probe",
+            "@20261101.csv",
+        ),
+        (
+            "Wed, 28 Oct 2026 10:00:00 GMT",
+            "skip-up-to-date",
+            "size-match-range-probe",
+            "@20261028.csv",
+        ),
+    ],
+    ids=["lm-mais-novo", "lm-igual", "lm-mais-antigo"],
+)
+def test_range_por_chave_respeita_o_last_modified(
+    tmp_path: Path, last_modified, acao, motivo, sufixo
+):
+    vigente = _vigente(tmp_path)
+    app, _ = _app(
+        _range_405({"Last-Modified": last_modified}), FreshnessPolicy.HEAD_FALLBACK_GET
+    )
+    item = app.check_entry(ENTRY, tmp_path)
+    assert (item.action, item.reason) == (acao, motivo)
+    assert item.local_path.endswith(sufixo)
+    assert item.current_local_path == str(vigente)
+
+
+def test_range_lm_mais_novo_e_o_resultado_do_main_sem_politica(tmp_path: Path):
+    """O veredito de ``download`` é o mesmo de quem não declara política."""
+    _vigente(tmp_path)
+    cab = {"Last-Modified": "Thu, 10 Dec 2026 10:00:00 GMT"}
+    sem, _ = _app(_range_405(cab), None)
+    com, _ = _app(_range_405(cab), FreshnessPolicy.HEAD_FALLBACK_GET)
+    a = sem.check_entry(ENTRY, tmp_path)
+    b = com.check_entry(ENTRY, tmp_path)
+    assert (a.action, a.reason, a.local_path) == (b.action, b.reason, b.local_path)
+
+
+@pytest.mark.parametrize(
+    ("etag_remoto", "etag_gravado", "acao"),
+    [
+        ('"novo"', '"velho"', "download"),
+        ('"igual"', '"igual"', "skip-up-to-date"),
+        ('"qualquer"', None, "skip-up-to-date"),
+    ],
+    ids=["diferente", "igual", "sidecar-sem-etag"],
+)
+def test_range_por_chave_respeita_o_etag(
+    tmp_path: Path, etag_remoto, etag_gravado, acao
+):
+    _vigente(tmp_path, etag_gravado)
+    app, _ = _app(_range_405({"ETag": etag_remoto}), FreshnessPolicy.HEAD_FALLBACK_GET)
+    item = app.check_entry(ENTRY, tmp_path)
+    assert item.action == acao
+    assert item.remote_etag == etag_remoto
+
+
+def test_range_head_200_sem_validadores_tambem_respeita_o_last_modified(tmp_path: Path):
+    _vigente(tmp_path)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "HEAD":
+            return httpx2.Response(200)
+        return httpx2.Response(
+            206,
+            headers={
+                "Content-Range": "bytes 0-0/4",
+                "Last-Modified": "Thu, 10 Dec 2026 10:00:00 GMT",
+            },
+            content=b"a",
+        )
+
+    app, _ = _app(handler, FreshnessPolicy.HEAD_FALLBACK_GET)
+    item = app.check_entry(ENTRY, tmp_path)
+    assert (item.action, item.reason) == ("download", "range-probe")

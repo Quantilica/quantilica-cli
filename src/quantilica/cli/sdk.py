@@ -37,7 +37,7 @@ from quantilica.core.http import (
     resolve_verify_from_env,
 )
 from quantilica.core.logging import get_logger
-from quantilica.core.manifests import manifest_sidecar_path
+from quantilica.core.manifests import manifest_sidecar_path, read_sidecar_source_meta
 from quantilica.core.registry import FetcherInfo
 from quantilica.core.storage import (
     StampedDataRepository,
@@ -349,6 +349,41 @@ def _current_local_version(target: Path) -> Path | None:
         if best is None or (stamp, name) > best:
             best = (stamp, name)
     return directory / best[1] if best else None
+
+
+def _version_covers_remote(current: Path, headers: Mapping[str, str]) -> bool:
+    """A versão local vigente ``current`` ainda vale diante dos validadores do Range?
+
+    ``Last-Modified``: só vale se a data do carimbo do nome (sem carimbo, a do
+    mtime do arquivo) é maior ou igual à dele; uma fonte que republicou depois
+    do carimbo não é coberta pela versão vigente. ``ETag``: se o sidecar da
+    versão guarda o ``ETag`` de origem (``source_meta.etag``), tem de ser
+    igual; sem o dado no sidecar, o ``ETag`` não decide. Sem nenhum dos dois
+    cabeçalhos, a versão vale.
+    """
+    lm = _parse_head_date(headers.get("Last-Modified"))
+    if lm is not None:
+        stamp = _split_stamp(current.name)[1]
+        if stamp:
+            local_day = dt.datetime.strptime(stamp[:8], "%Y%m%d").date()
+        else:
+            try:
+                local_day = dt.datetime.fromtimestamp(
+                    current.stat().st_mtime, tz=dt.UTC
+                ).date()
+            except OSError:
+                return False
+        if local_day < lm:
+            return False
+    etag = headers.get("ETag")
+    if etag:
+        meta = None
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+            meta = read_sidecar_source_meta(current)
+        recorded = getattr(meta, "etag", None)
+        if recorded and recorded != etag:
+            return False
+    return True
 
 
 def _coerce_source_datetime(value: Any) -> dt.datetime | None:
@@ -2634,7 +2669,10 @@ class FetcherApp:
             attempts: Número de tentativas do GET (padrão ``_PROBE_ATTEMPTS``).
             by_key: Compara com a versão local vigente achada pelo nome sem o
                 carimbo ``@data`` (``current_local_path``), em vez de só com o
-                nome que o ``sync`` gravaria; e, sem tamanho mas com ``ETag`` ou
+                nome que o ``sync`` gravaria, mas só se ela cobre o ``Last-Modified``
+                (carimbo do nome >= a data dele) e o ``ETag`` (igual ao
+                ``source_meta.etag`` do sidecar, quando este o guarda) da
+                resposta; senão compara com o ``local`` do ``sync``. Sem tamanho mas com ``ETag`` ou
                 ``Last-Modified`` na resposta, devolve o veredito com esses
                 validadores (``download``) em vez de descartá-los.
 
@@ -2715,7 +2753,10 @@ class FetcherApp:
         # Com ``by_key``, o arquivo que vale é a versão local vigente (o nome do
         # ``sync`` leva a data do servidor, ou a de hoje sem ela).
         current = _current_local_version(local) if by_key else None
-        compared = current or local
+        # A versão vigente só vale se ainda cobre o que o Range diz da fonte
+        # (``Last-Modified`` e ``ETag``); senão compara-se com o nome do ``sync``.
+        covers = current is not None and _version_covers_remote(current, headers)
+        compared = current if current is not None and covers else local
         sidecar = manifest_sidecar_path(compared)
         local_exists = compared.exists()
         exists = local_exists or sidecar.exists()
