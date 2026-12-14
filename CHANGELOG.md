@@ -7,6 +7,10 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Alterado
+
+- **`check` respeita a `freshness_policy` do app** (`FetcherApp.check_entry`); quem não declara política segue como antes. Sob `REMOTE_ONLY` o `check` deixa de sondar (nem HEAD nem Range), como o `sync` dessa política: o nome vem do `path_builder` sem data de servidor, a versão local vigente é achada pela chave lógica do arquivo (sem extensão nem carimbo `@data`, pela de carimbo mais novo) e vai em `local_path`, e o veredito é `download` com `not-present` (sem versão local) ou `remote-only-revalidate` (com ela). Antes o `check` sondava, montava o nome com o `Last-Modified` e nunca achava o arquivo que o `sync` gravava, então `check` e `sync` discordavam. Sob `HEAD_FALLBACK_GET`, o HEAD recusado com 400 ou 501 e o HEAD `200` sem nenhum validador (`ETag`, `Last-Modified` ou `Content-Length` positivo) passam ao probe `Range: bytes=0-0`; se nem ele traz validador, o veredito é `download` com `no-validators` e `local_path` aponta a versão local vigente. Sob `HEAD_OR_MANIFEST` e sem política nada muda (403 e 405 seguem para o probe Range).
+
 ### Corrigido
 
 - A reserva offline do `quantilica health` (usada sem registro público e sem cache) sonda o `comex` no host atual da fonte e o `inmet` em um endpoint que responde: o host antigo do comex saiu do ar e `/estacoes` do inmet devolve 404.

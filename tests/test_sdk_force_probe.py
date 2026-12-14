@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -743,7 +744,17 @@ def test_sync_from_plan_remote_only_ignora_last_modified_do_plano(tmp_path: Path
         path_builder=track_path,
     )
     plan = app.check_datasets([ENTRY], tmp_path, workers=1)
-    assert plan.items[0].remote_last_modified is not None
+    # Sob REMOTE_ONLY o check não sonda: o plano não traz data de servidor. Um
+    # plano de outra origem (ou de um check antigo) pode trazê-la; o sync a ignora.
+    assert plan.items[0].remote_last_modified is None
+    plan = dataclasses.replace(
+        plan,
+        items=[
+            dataclasses.replace(
+                plan.items[0], remote_last_modified="Sat, 28 Nov 2026 07:14:16 GMT"
+            )
+        ],
+    )
     saved_dates.clear()
 
     plan_path = tmp_path / "plan.json"
