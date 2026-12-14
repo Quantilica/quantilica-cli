@@ -7,6 +7,10 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- A reserva offline do `quantilica health` (usada sem registro público e sem cache) sonda o `comex` no host atual da fonte e o `inmet` em um endpoint que responde: o host antigo do comex saiu do ar e `/estacoes` do inmet devolve 404.
+
 ## [0.35.0] - 2026-12-13
 
 ### Adicionado

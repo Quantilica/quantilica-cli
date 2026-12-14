@@ -33,8 +33,8 @@ HEALTH_SOURCES: list[tuple[str, str]] = [
         "tesouro_direto",
         "https://www.tesourotransparente.gov.br/ckan/api/3/action/package_search?rows=1",
     ),
-    ("comex", "https://balanca.economia.gov.br"),
-    ("inmet", "https://apitempo.inmet.gov.br/estacoes"),
+    ("comex", "https://balanca.mdic.gov.br/balanca/bd/"),
+    ("inmet", "https://apitempo.inmet.gov.br/estacoes/T"),
 ]
 
 
