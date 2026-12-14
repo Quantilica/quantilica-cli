@@ -36,7 +36,6 @@ from quantilica.core.http import (
     is_remote_more_recent,
     resolve_verify_from_env,
 )
-from quantilica.core.lake import file_key, select_current
 from quantilica.core.logging import get_logger
 from quantilica.core.manifests import manifest_sidecar_path
 from quantilica.core.registry import FetcherInfo
@@ -300,22 +299,40 @@ def _head_without_validators(response: Any) -> bool:
     return not (raw.isascii() and raw.isdecimal() and int(raw) > 0)
 
 
-def _current_local_version(target: Path) -> Path | None:
-    """Versão local vigente de ``target``, achada pela chave lógica do arquivo.
+_VERSION_STAMP = re.compile(r"@(\d{8})(?:T(\d{6}))?(?=\.|$)")
 
-    A chave ignora a extensão e o carimbo ``@data`` (``x@20261021.csv`` e
-    ``x.csv`` são o mesmo arquivo), e só valem os arquivos da mesma pasta e da
-    mesma extensão. Vale a de carimbo mais novo (``select_current``); um
-    sidecar ``.manifest.json`` sem o dado (retenção efêmera) também conta. Sem
-    nenhuma versão, ``None``.
+
+def _split_stamp(name: str) -> tuple[str, str]:
+    """``(nome sem o carimbo, carimbo)`` de um arquivo bruto.
+
+    ``x_2023@20261105.csv`` -> ``("x_2023.csv", "20261105T000000")``; sem
+    carimbo, o carimbo é vazio (a versão mais antiga possível).
+    """
+    found = list(_VERSION_STAMP.finditer(name))
+    if not found:
+        return name, ""
+    m = found[-1]
+    stamp = f"{m.group(1)}T{m.group(2) or '000000'}"
+    return name[: m.start()] + name[m.end() :], stamp
+
+
+def _current_local_version(target: Path) -> Path | None:
+    """Versão local vigente de ``target``, achada pelo nome sem o carimbo.
+
+    Duas versões são o mesmo arquivo quando só o carimbo ``@AAAAMMDD`` (ou
+    ``@AAAAMMDDTHHMMSS``) do nome difere (``x@20261021.csv`` e ``x.csv``): o
+    resto do nome, extensões inclusive, tem de ser igual (sem distinguir
+    maiúsculas). Isso vale para qualquer extensão e não confunde ``.csv.gz``
+    com ``.csv.zip``. Vale a de carimbo mais novo; a sem carimbo é a mais
+    antiga. Um sidecar ``.manifest.json`` sem o dado (retenção efêmera) também
+    conta, e temporários ``.tmp`` são ignorados. Sem nenhuma versão, ``None``.
     """
     directory = target.parent
     if not directory.is_dir():
         return None
-    key = file_key(target)
-    extension = target.suffix.lower()
+    wanted = _split_stamp(target.name)[0].lower()
     suffix = ".manifest.json"
-    names: set[str] = set()
+    best: tuple[str, str] | None = None
     try:
         children = list(directory.iterdir())
     except OSError:
@@ -326,10 +343,12 @@ def _current_local_version(target: Path) -> Path | None:
             name = name[: -len(suffix)]
         elif not child.is_file() or name.endswith(".tmp"):
             continue
-        if Path(name).suffix.lower() == extension and file_key(name) == key:
-            names.add(name)
-    chosen = select_current(sorted(names))
-    return directory / chosen[-1] if chosen else None
+        bare, stamp = _split_stamp(name)
+        if bare.lower() != wanted:
+            continue
+        if best is None or (stamp, name) > best:
+            best = (stamp, name)
+    return directory / best[1] if best else None
 
 
 def _coerce_source_datetime(value: Any) -> dt.datetime | None:
@@ -409,7 +428,11 @@ class CheckPlanItem:
         id: Dataset entry identifier.
         url: Remote URL that was checked.
         partition: Human-readable partition label, or None.
-        local_path: Local destination path the entry maps to.
+        local_path: Local destination path the entry maps to: o que o ``sync``
+            gravaria (``path_builder`` com a data do servidor, quando a sonda a
+            traz). É por esse caminho que o planejador de ingestão acha o
+            histórico da entrada; não é a versão local que já existe (ver
+            ``current_local_path``).
         remote_etag: Remote ETag header, or None.
         remote_last_modified: Remote Last-Modified header, or None.
         remote_size: Remote Content-Length, or None.
@@ -425,6 +448,13 @@ class CheckPlanItem:
             ``Last-Modified``. ``None`` (default, also in plans written by older
             versions and by overridden ``check_entry``) means unknown: the date
             is then not recorded as a header date in the sidecar.
+        policy: ``freshness_policy`` declarada pelo app que produziu o veredito
+            (``"head_or_manifest"``, ``"head_fallback_get"`` ou ``"remote_only"``),
+            ou ``None`` sem política declarada. Só informativo.
+        current_local_path: Versão local vigente achada pelo nome sem o carimbo
+            ``@data``, quando existe e o ``check`` a procurou (hoje, nos vereditos
+            do ``HEAD_FALLBACK_GET`` por Range ou sem validadores). Só
+            informativo: nenhum consumidor decide por ele.
     """
 
     dataset: str
@@ -440,6 +470,8 @@ class CheckPlanItem:
     reason: str
     entry: dict[str, Any]
     remote_last_modified_source: str | None = None
+    policy: str | None = None
+    current_local_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -511,6 +543,12 @@ class CheckPlan:
                         if it.remote_last_modified_source
                         else {}
                     ),
+                    **({"policy": it.policy} if it.policy else {}),
+                    **(
+                        {"current_local_path": it.current_local_path}
+                        if it.current_local_path
+                        else {}
+                    ),
                 }
                 for it in self.items
             ],
@@ -570,6 +608,12 @@ class CheckPlan:
                     remote_last_modified_source=(
                         str(raw["remote_last_modified_source"])
                         if raw.get("remote_last_modified_source")
+                        else None
+                    ),
+                    policy=str(raw["policy"]) if raw.get("policy") else None,
+                    current_local_path=(
+                        str(raw["current_local_path"])
+                        if raw.get("current_local_path")
                         else None
                     ),
                 )
@@ -2336,21 +2380,22 @@ class FetcherApp:
         including ``fallback_urls``) and compares against the local stamped
         file using the same freshness predicate as the download path.
 
-        A ``freshness_policy`` declarada pelo app muda a sondagem; sem
-        política, vale o comportamento acima:
+        A ``freshness_policy`` declarada pelo app (``FreshnessPolicy``) só
+        muda o ``check`` no ``HEAD_FALLBACK_GET``; sem política, no
+        ``HEAD_OR_MANIFEST`` e no ``REMOTE_ONLY`` vale o comportamento acima
+        (o ``REMOTE_ONLY`` segue sondando: o planejador de ingestão precisa do
+        tamanho remoto e o 404 da fonte tem de aparecer no plano):
 
-        * ``REMOTE_ONLY``: **não sonda** (nem HEAD nem Range), como o ``sync``.
-          A versão local vigente é achada pela chave lógica do arquivo (sem
-          extensão nem carimbo ``@data``), não pelo nome com o ``Last-Modified``
-          de hoje; o veredito é ``download`` (``not-present`` sem versão local,
-          ``remote-only-revalidate`` com ela) e a decisão final fica com a
-          deduplicação por ``sha256`` do download.
-        * ``HEAD_FALLBACK_GET``: além de 403/405, o HEAD recusado com 400 ou
-          501 e o HEAD ``200`` sem nenhum validador (``ETag``, ``Last-Modified``
-          ou ``Content-Length`` positivo) passam ao probe ``Range: bytes=0-0``;
-          se nem ele traz validador, o veredito é ``download`` com
-          ``no-validators`` (em vez de comparar com um nome carimbado hoje).
-        * ``HEAD_OR_MANIFEST``: o comportamento padrão.
+        * ``FreshnessPolicy.HEAD_FALLBACK_GET``: além de 403/405, o HEAD
+          recusado com 400 ou 501 e o HEAD ``200`` sem nenhum validador
+          (``ETag``, ``Last-Modified`` ou ``Content-Length`` positivo) passam ao
+          probe ``Range: bytes=0-0`` (uma tentativa só, no segundo caso). O
+          arquivo local é comparado pelo nome sem o carimbo ``@data``: a
+          versão vigente vai em ``current_local_path``, e ``local_path``
+          segue sendo o que o ``sync`` gravaria. Se nem o Range traz
+          validador, o veredito é ``download`` com ``no-validators``.
+
+        O veredito leva ``policy`` com a política declarada (informativo).
 
         Args:
             entry: Dictionary containing dataset metadata (url, id, etc).
@@ -2359,12 +2404,22 @@ class FetcherApp:
         Returns:
             The freshness verdict for the entry.
         """
+        policy = self._freshness_policy()
+        item = self._check_entry_http(entry, output_dir, policy)
+        if policy is not None and item.policy is None:
+            item = dataclasses.replace(item, policy=policy.value)
+        return item
+
+    def _check_entry_http(
+        self,
+        entry: dict[str, Any],
+        output_dir: Path,
+        policy: FreshnessPolicy | None,
+    ) -> CheckPlanItem:
+        """Sondagem HEAD (e Range) do :meth:`check_entry`."""
         dataset = str(entry.get("group") or entry.get("id") or "datasets")
         eid = str(entry.get("id", "unknown"))
         partition = _partition_label(entry)
-        policy = self._freshness_policy()
-        if policy == FreshnessPolicy.REMOTE_ONLY:
-            return self._check_remote_only(entry, output_dir, dataset, eid, partition)
         fallback_get = policy == FreshnessPolicy.HEAD_FALLBACK_GET
         range_statuses = (400, 403, 405, 501) if fallback_get else (403, 405)
         urls_to_try = [entry["url"]]
@@ -2392,7 +2447,12 @@ class FetcherApp:
                     if exc.status_code in range_statuses:
                         try:
                             probed = self._range_probe(
-                                entry, output_dir, url, partition, client=client
+                                entry,
+                                output_dir,
+                                url,
+                                partition,
+                                client=client,
+                                by_key=fallback_get,
                             )
                         except _ProbeNotFoundError:
                             # HEAD recusado, mas o GET de probe prova que sumiu.
@@ -2418,10 +2478,17 @@ class FetcherApp:
                 self._registrar_conexao_check(url, ticket, None)
                 if fallback_get and _head_without_validators(candidate):
                     # HEAD 200 sem nada com que comparar: o GET Range pode trazer
-                    # o tamanho (``Content-Range``).
+                    # o tamanho (``Content-Range``). Uma tentativa só: o HEAD
+                    # respondeu, o Range é um complemento.
                     try:
                         probed = self._range_probe(
-                            entry, output_dir, url, partition, client=client
+                            entry,
+                            output_dir,
+                            url,
+                            partition,
+                            client=client,
+                            attempts=1,
+                            by_key=True,
                         )
                     except _ProbeNotFoundError:
                         probed = None  # o HEAD respondeu 200: segue com ele
@@ -2476,13 +2543,15 @@ class FetcherApp:
         except (TypeError, ValueError):
             size = None
         last_modified = _parse_head_date(head.headers.get("Last-Modified"))
+        local = self.path_builder(output_dir, entry, last_modified)
+        sidecar = manifest_sidecar_path(local)
+        exists = local.exists() or sidecar.exists()
         if fallback_get and _head_without_validators(head):
             # Nem o HEAD nem o Range trouxeram validador: nada prova que o
-            # arquivo local está em dia. A versão local é achada pela chave (o
-            # nome calculado com a data de hoje nunca existiria).
-            target = self.path_builder(output_dir, entry, None)
-            current = _current_local_version(target)
-            local = current or target
+            # arquivo local está em dia. ``local_path`` é o que o ``sync``
+            # gravaria (o planejador acha o histórico por ele); a versão local
+            # vigente, achada pelo nome sem o carimbo, vai à parte.
+            current = _current_local_version(local)
             return CheckPlanItem(
                 dataset=dataset,
                 id=eid,
@@ -2492,14 +2561,12 @@ class FetcherApp:
                 remote_etag=None,
                 remote_last_modified=None,
                 remote_size=None,
-                local_exists=current is not None,
+                local_exists=exists or current is not None,
                 action="download",
                 reason="no-validators",
                 entry=dict(entry),
+                current_local_path=str(current) if current else None,
             )
-        local = self.path_builder(output_dir, entry, last_modified)
-        sidecar = manifest_sidecar_path(local)
-        exists = local.exists() or sidecar.exists()
         # O tamanho do catálogo só conta se o HEAD não declara tamanho nenhum
         # (``Content-Length`` ou ``ETag`` com tamanho) e só dá por defasado o
         # arquivo local MENOR que ele (cópia truncada).
@@ -2531,41 +2598,6 @@ class FetcherApp:
             ),
         )
 
-    def _check_remote_only(
-        self,
-        entry: dict[str, Any],
-        output_dir: Path,
-        dataset: str,
-        eid: str,
-        partition: str | None,
-    ) -> CheckPlanItem:
-        """Veredito do ``check`` sob ``REMOTE_ONLY``: sem rede.
-
-        O ``sync`` dessa política não sonda (o conteúdo é a única verdade,
-        decidida pelo ``sha256`` depois do download), então o ``check`` também
-        não: o nome vem do ``path_builder`` sem data de servidor, igual ao do
-        ``sync``, e a versão local vigente, achada pela chave lógica, vai em
-        ``local_path`` (é por esse caminho que um planejador externo acha o
-        histórico da entrada).
-        """
-        target = self.path_builder(output_dir, entry, None)
-        current = _current_local_version(target)
-        local = current or target
-        return CheckPlanItem(
-            dataset=dataset,
-            id=eid,
-            url=str(entry["url"]),
-            partition=partition,
-            local_path=str(local),
-            remote_etag=None,
-            remote_last_modified=None,
-            remote_size=None,
-            local_exists=current is not None,
-            action="download",
-            reason="remote-only-revalidate" if current else "not-present",
-            entry=dict(entry),
-        )
-
     def entry_from_plan(self, data: dict[str, Any]) -> dict[str, Any]:
         """Restaura uma entry desserializada de um :class:`CheckPlan`.
 
@@ -2589,11 +2621,22 @@ class FetcherApp:
         url: str,
         partition: str | None,
         client: Any = None,
+        *,
+        attempts: int | None = None,
+        by_key: bool = False,
     ) -> CheckPlanItem | None:
         """Probe ``GET`` com ``Range: bytes=0-0`` quando o ``HEAD`` é recusado.
 
         Nunca lê o corpo: se o servidor ignorar o Range e responder 200, a
         resposta é fechada sem consumir o body.
+
+        Args:
+            attempts: Número de tentativas do GET (padrão ``_PROBE_ATTEMPTS``).
+            by_key: Compara com a versão local vigente achada pelo nome sem o
+                carimbo ``@data`` (``current_local_path``), em vez de só com o
+                nome que o ``sync`` gravaria; e, sem tamanho mas com ``ETag`` ou
+                ``Last-Modified`` na resposta, devolve o veredito com esses
+                validadores (``download``) em vez de descartá-los.
 
         Returns:
             O veredito da entrada, ou ``None`` se o client não suporta
@@ -2613,7 +2656,8 @@ class FetcherApp:
             if self.probe_use_range
             else {"Accept-Encoding": "identity"}
         )
-        for attempt in range(1, _PROBE_ATTEMPTS + 1):
+        max_attempts = attempts if attempts is not None else _PROBE_ATTEMPTS
+        for attempt in range(1, max_attempts + 1):
             try:
                 with stream(
                     "GET",
@@ -2638,7 +2682,7 @@ class FetcherApp:
             # 429/5xx ou erro de transporte transitório (ex.: 503 intermitente
             # do gov.br): sem nova tentativa, uma URL removida viraria
             # "download" e falharia com 404 no sync.
-            if retryable and attempt < _PROBE_ATTEMPTS:
+            if retryable and attempt < max_attempts:
                 time.sleep(_PROBE_BACKOFF_S * attempt)
                 continue
             # WARNING: uma execução agendada não roda com --verbose e precisa registrar a causa.
@@ -2661,22 +2705,29 @@ class FetcherApp:
                 return None  # Content-Length seria o tamanho comprimido
             raw = (headers.get("Content-Length") or "").strip()
             total = int(raw) if raw.isdigit() else None
-        if total is None:
+        if total is None and not (
+            by_key and (headers.get("ETag") or headers.get("Last-Modified"))
+        ):
             return None
 
         last_modified = _parse_head_date(headers.get("Last-Modified"))
         local = self.path_builder(output_dir, entry, last_modified)
-        sidecar = manifest_sidecar_path(local)
-        local_exists = local.exists()
+        # Com ``by_key``, o arquivo que vale é a versão local vigente (o nome do
+        # ``sync`` leva a data do servidor, ou a de hoje sem ela).
+        current = _current_local_version(local) if by_key else None
+        compared = current or local
+        sidecar = manifest_sidecar_path(compared)
+        local_exists = compared.exists()
         exists = local_exists or sidecar.exists()
         action, reason = "download", "range-probe"
-        if local_exists and local.stat().st_size == total:
-            action, reason = "skip-up-to-date", "size-match-range-probe"
-        elif sidecar.exists():
-            with contextlib.suppress(OSError, ValueError, AttributeError):
-                data = json.loads(sidecar.read_text(encoding="utf-8"))
-                if data.get("size_bytes") == total:
-                    action, reason = "skip-up-to-date", "size-match-range-probe"
+        if total is not None:
+            if local_exists and compared.stat().st_size == total:
+                action, reason = "skip-up-to-date", "size-match-range-probe"
+            elif sidecar.exists():
+                with contextlib.suppress(OSError, ValueError, AttributeError):
+                    data = json.loads(sidecar.read_text(encoding="utf-8"))
+                    if data.get("size_bytes") == total:
+                        action, reason = "skip-up-to-date", "size-match-range-probe"
         return CheckPlanItem(
             dataset=str(entry.get("group") or entry.get("id") or "datasets"),
             id=str(entry.get("id", "unknown")),
@@ -2693,6 +2744,7 @@ class FetcherApp:
             remote_last_modified_source="header"
             if headers.get("Last-Modified")
             else None,
+            current_local_path=str(current) if current else None,
         )
 
     def _check_entry_isolated(
