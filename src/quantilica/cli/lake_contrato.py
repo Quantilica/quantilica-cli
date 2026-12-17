@@ -206,6 +206,7 @@ class ColunaProposta:
     revisar: list[str] = field(default_factory=list)
     ja_tipada: bool = False
     sem_amostra: bool = False
+    variantes: list[str] = field(default_factory=list)
 
     @property
     def tipo_logico(self) -> str:
@@ -245,9 +246,10 @@ class PropostaDataset:
     @property
     def renomeacoes(self) -> list[dict[str, str]]:
         return [
-            {"de": c.nome_atual, "para": c.nome}
+            {"de": de, "para": c.nome}
             for c in self.colunas
-            if c.nome_atual != c.nome
+            for de in (c.nome_atual, *c.variantes)
+            if de != c.nome
         ]
 
     @property
@@ -415,6 +417,8 @@ def _resolver_nomes(colunas: list[ColunaProposta], nomes_mod: Any) -> None:
             continue
         usadas[chave_atual] = c.nome
         c.nome_na_fonte = [c.nome_atual]
+    for c in colunas:
+        c.nome_na_fonte += [v for v in c.variantes if v not in c.nome_na_fonte]
 
 
 # --- inferência sobre texto -------------------------------------------------------
@@ -782,6 +786,14 @@ def inferir_texto(
         )
         if codigo:
             inf.motivo = "texto: o nome indica código ou identificador"
+    if not codigo:
+        zeros = [v for v in sem_suspeitos if v.isdigit() and len(v) > 1 and v[0] == "0"]
+        if zeros and all(v.isdigit() for v in sem_suspeitos):
+            inf.revisar.append(
+                "só dígitos, com zero à esquerda (ex.: "
+                f"{_lista_curta(sorted(zeros))}): código de largura fixa ou "
+                "número preenchido? se for número (idade, contagem), declare int32"
+            )
     for v, c in suspeitos.items():
         inf.revisar.append(
             f"valor suspeito de sentinela {v!r} ({c / total:.2%} da amostra) "
@@ -1170,9 +1182,19 @@ def propor_dataset(
     reservadas: list[str] = []
     nomes_atuais = [f.name for f in amostra.esquema]
     nomes_atuais += [nome for nome in tipos_por_coluna if nome not in nomes_atuais]
+    # cabeçalhos que só diferem na caixa, no acento ou na pontuação são a mesma
+    # coluna em eras diferentes: uma coluna do contrato com os dois nomes na fonte
+    grupos: dict[str, list[str]] = {}
+    for nome_atual in nomes_atuais:
+        if nome_atual not in RESERVADOS:
+            grupos.setdefault(_chave(nome_atual), []).append(nome_atual)
+    variantes = {g[0]: g[1:] for g in grupos.values() if len(g) > 1}
+    absorvidas = {v for vs in variantes.values() for v in vs}
     for nome_atual in nomes_atuais:
         if nome_atual in RESERVADOS:
             reservadas.append(nome_atual)
+            continue
+        if nome_atual in absorvidas:
             continue
         origem = dona.get(nome_atual, amostra)
         no_recente = nome_atual in amostra.esquema.names
@@ -1185,6 +1207,12 @@ def propor_dataset(
         nome, motivo_nome, revisar = _escolher_nome(nome_atual, valores, nomes_mod)
         c = ColunaProposta(nome_atual, nome, "string")
         c.motivos.append(f"nome: {motivo_nome}")
+        if nome_atual in variantes:
+            c.variantes = variantes[nome_atual]
+            c.motivos.append(
+                "nome: cabeçalhos que só diferem na caixa/acento (mesma coluna em "
+                f"outras eras): {', '.join(repr(v) for v in c.variantes)}"
+            )
         c.revisar.extend(revisar)
         if any(p.codigo == "prefixo_criptico" for p in nomes_mod.verificar_nome(nome)):
             c.revisar.append("nome descritivo (prefixo críptico de fonte)")

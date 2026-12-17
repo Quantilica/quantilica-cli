@@ -169,6 +169,12 @@ def test_codigo_com_zero_a_esquerda_fica_string(lake: Path) -> None:
     assert atual["Código do Item"].tipo == "string"
 
 
+def test_zero_a_esquerda_sem_nome_de_codigo_pede_revisao(lake: Path) -> None:
+    c = _por_atual(_propor(lake))["Setor"]
+    assert c.tipo == "string"
+    assert any("zero à esquerda" in r for r in c.revisar)
+
+
 def test_inteiro_puro(lake: Path) -> None:
     c = _por_atual(_propor(lake))["Quantidade"]
     assert c.tipo == "int32"
@@ -489,3 +495,17 @@ def test_help_do_comando() -> None:
         "RASCUNHO",
     ):
         assert opcao in result.output
+
+
+def test_cabecalhos_que_so_diferem_na_caixa_viram_uma_coluna(tmp_path: Path) -> None:
+    pasta = tmp_path / "lake" / "f" / "d"
+    pasta.mkdir(parents=True)
+    pq.write_table(pa.table({"CNPJ_Fundo": ["1", "2"]}), pasta / "a.parquet")
+    pq.write_table(pa.table({"CNPJ_FUNDO": ["3", "4"]}), pasta / "b.parquet")
+    os.utime(pasta / "a.parquet", (1_600_000_000, 1_600_000_000))
+    p = lake_contrato.propor_dataset(tmp_path / "lake", "f", "d")
+    assert [c.nome for c in p.colunas] == ["cnpj_fundo"]
+    assert sorted(p.colunas[0].nome_na_fonte) == ["CNPJ_FUNDO", "CNPJ_Fundo"]
+    assert {r["de"] for r in p.renomeacoes} == {"CNPJ_FUNDO", "CNPJ_Fundo"}
+    contrato = schema.DataContract.from_toml(p.toml)
+    assert len(contrato.fields) == 1
