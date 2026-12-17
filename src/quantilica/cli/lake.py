@@ -3,6 +3,8 @@
 Fluxo: bruto local -> ``select`` (visão só com a versão vigente de cada
 arquivo) -> ``build`` (visão -> Parquet) -> ``audit`` (prova que o lake está
 completo e íntegro). O ledger do acervo é opcional em todas as etapas.
+``propor-contrato`` lê o lake (sem escrever nele) e rascunha o contrato de
+colunas de cada dataset de uma fonte.
 
 ``select`` só depende do ``quantilica-core``. ``build`` e ``audit`` usam o
 ``quantilica-analytics`` (extra ``lake``), importado só quando o comando roda,
@@ -29,7 +31,10 @@ if TYPE_CHECKING:
     from quantilica.core.lake import LinkMode as CoreLinkMode
 
 app = typer.Typer(
-    help="Montar e auditar o lake: bruto local → select → build → audit.",
+    help=(
+        "Montar e auditar o lake: bruto local → select → build → audit; "
+        "propor-contrato rascunha o contrato de colunas."
+    ),
     no_args_is_help=True,
 )
 
@@ -829,6 +834,26 @@ def audit(
         int | None,
         typer.Option("--workers", min=1, help="Threads que leem os rodapés"),
     ] = None,
+    colunas: Annotated[
+        bool,
+        typer.Option(
+            "--colunas/--no-colunas",
+            help="Confere também as colunas: nome fora do padrão, tipo proibido, "
+            "tipo instável entre arquivos, divergência do contrato e falhas de "
+            "cast (padrão: desligado)",
+        ),
+    ] = False,
+    cast_nulls_max_frac: Annotated[
+        float,
+        typer.Option(
+            "--cast-nulls-max-frac",
+            min=0.0,
+            max=1.0,
+            help="Fração máxima de valores que viraram nulo por falha de cast "
+            "(rodapé quantilica.cast_nulls) antes de virar achado; só vale com "
+            "--colunas",
+        ),
+    ] = 0.001,
     json_stdout: Annotated[
         bool,
         typer.Option(
@@ -845,7 +870,11 @@ def audit(
         ),
     ] = None,
 ) -> None:
-    """Audita o lake; sai com 0 se aprovado e com 1 se houver achados."""
+    """Audita o lake; sai com 0 se aprovado e com 1 se houver achados.
+
+    Achados informativos (como `schema_version_ausente`, de um Parquet gravado
+    antes do rodapé de versão) aparecem no resumo, mas não reprovam a saída.
+    """
     try:
         # extra opcional `lake`: ausente do ambiente de dev padrão
         from quantilica.analytics.lake_audit import (  # pyright: ignore[reportMissingImports]
@@ -854,6 +883,14 @@ def audit(
     except ImportError as exc:
         raise _missing_analytics("audit", exc) from None
 
+    if colunas and not _accepts(lake_audit, "checks_de_colunas"):
+        raise _fail("--colunas pede uma versão mais nova do quantilica-analytics.")
+    # só vai quando o motor conhece as keywords (um analytics antigo não as tem)
+    column_args: dict[str, Any] = (
+        {"checks_de_colunas": colunas, "cast_nulls_max_frac": cast_nulls_max_frac}
+        if _accepts(lake_audit, "checks_de_colunas")
+        else {}
+    )
     wanted = _split_sources(sources)
     known = _read_list(exceptions) if exceptions is not None else []
     try:
@@ -868,6 +905,7 @@ def audit(
                 known_exceptions=known,
                 rehash=rehash,
                 workers=workers,
+                **column_args,
             )
     except KeyboardInterrupt:
         err_console.print("[yellow]Interrompido.[/yellow]")
@@ -884,3 +922,183 @@ def audit(
     typer.echo(report.to_json() if json_stdout else report.to_text())
     if not report.ok:
         raise typer.Exit(EXIT_FAILURE)
+
+
+def _lake_padrao() -> Path | None:
+    """Raiz padrão do lake (``QUANTILICA_LAKE_DIR``), se o core a resolve."""
+    try:
+        from quantilica.core.lake import lake_root
+    except ImportError:  # pragma: no cover - core sem o módulo lake
+        return None
+    return lake_root()
+
+
+def _dentro_de(pasta: Path, raiz: Path) -> bool:
+    try:
+        pasta.resolve().relative_to(raiz.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+@app.command("propor-contrato")
+def propor_contrato(
+    source: Annotated[
+        str,
+        typer.Argument(metavar="SOURCE", help="Id da fonte (pasta do lake)"),
+    ],
+    dataset: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--dataset",
+            help="Dataset a propor (repetível ou separado por vírgula); "
+            "padrão: todos da fonte",
+        ),
+    ] = None,
+    lake: Annotated[
+        Path | None,
+        typer.Option(
+            "--lake",
+            help="Raiz do lake, só lida (padrão: QUANTILICA_LAKE_DIR)",
+            file_okay=False,
+        ),
+    ] = None,
+    out: Annotated[
+        Path,
+        typer.Option(
+            "--out",
+            help="Pasta dos rascunhos (<dataset>.columns.toml e "
+            "<dataset>.renomeacoes.json); nunca dentro do lake",
+            file_okay=False,
+        ),
+    ] = Path("contratos-propostos"),
+    amostra: Annotated[
+        int,
+        typer.Option(
+            "--amostra",
+            min=1,
+            help="Linhas lidas, no máximo, do Parquet mais recente de cada dataset",
+        ),
+    ] = 50_000,
+    maior_arquivo_mb: Annotated[
+        int,
+        typer.Option(
+            "--maior-arquivo-mb",
+            min=1,
+            help="Acima deste tamanho o Parquet só é lido por row groups que "
+            "caibam nele (nunca inteiro); se nenhum couber, só o rodapé",
+        ),
+    ] = 256,
+) -> None:
+    """Rascunha o contrato de colunas (TOML) e o mapa de renomeação do lake.
+
+    Para cada dataset da fonte lê o rodapé e uma amostra do Parquet mais recente
+    e propõe, por coluna, o nome conformado (glossário ou snake_case ASCII), o
+    tipo e o formato de leitura do texto. Cada decisão vem justificada num
+    comentário e a dúvida, marcada com `# REVISAR`. O resultado é um RASCUNHO para
+    revisão humana: nomes descritivos, sentinelas (`x`, `*` podem ser legenda) e
+    descrições ficam por conta de quem revisa. O lake não é alterado.
+    """
+    try:
+        # extra opcional `lake`: ausente do ambiente de dev padrão
+        import pyarrow  # noqa: F401
+        from quantilica.analytics.lake_nomes import (  # noqa: F401  # pyright: ignore[reportMissingImports]
+            normalizar_nome,
+        )
+        from quantilica.analytics.schema import (  # pyright: ignore[reportMissingImports]
+            ContratoInvalido,
+        )
+    except ImportError as exc:
+        raise _missing_analytics("propor-contrato", exc) from None
+    from quantilica.cli import lake_contrato
+
+    raiz = lake if lake is not None else _lake_padrao()
+    if raiz is None or not raiz.is_dir():
+        raise _fail(
+            "informe o lake com --lake (ou QUANTILICA_LAKE_DIR)"
+            + (f"; {raiz} não existe" if raiz is not None else "")
+        )
+    if _dentro_de(out, raiz):
+        raise _fail("--out não pode ficar dentro do lake: o comando só lê o lake.")
+    disponiveis = lake_contrato.listar_datasets(raiz, source)
+    if not disponiveis:
+        raise _fail(f"a fonte {source!r} não tem datasets com Parquet em {raiz}")
+    pedidos = [
+        parte.strip()
+        for item in (dataset or [])
+        for parte in item.split(",")
+        if parte.strip()
+    ]
+    ausentes = [d for d in pedidos if d not in disponiveis]
+    if ausentes:
+        raise _fail(
+            f"dataset(s) inexistentes em {source}: {', '.join(ausentes)} "
+            f"(disponíveis: {', '.join(disponiveis)})"
+        )
+    alvo = pedidos or disponiveis
+
+    propostas = []
+    falhas: list[str] = []
+    for dataset_id in alvo:
+        try:
+            proposta = lake_contrato.propor_dataset(
+                raiz,
+                source,
+                dataset_id,
+                n=amostra,
+                maior_mb=maior_arquivo_mb,
+            )
+            lake_contrato.gravar_rascunho(proposta, out)
+        except KeyboardInterrupt:
+            err_console.print("[yellow]Interrompido.[/yellow]")
+            raise typer.Exit(EXIT_INTERRUPTED) from None
+        except (OSError, ValueError, ContratoInvalido) as exc:
+            falhas.append(dataset_id)
+            err_console.print(
+                f"[red]Erro:[/red] {escape(dataset_id)}: {escape(str(exc))}",
+                highlight=False,
+            )
+            continue
+        for aviso in proposta.avisos:
+            err_console.print(
+                f"[yellow]Aviso[/yellow] {escape(dataset_id)}: {escape(aviso)}",
+                highlight=False,
+            )
+        propostas.append(proposta)
+
+    if propostas:
+        typer.echo(_resumo_propostas(propostas))
+        typer.echo(
+            f"✓ Rascunhos em {out} (revise antes de usar; o lake não foi alterado)."
+        )
+    if falhas:
+        raise _fail(f"sem rascunho para: {', '.join(falhas)}")
+
+
+def _resumo_propostas(propostas: list[Any]) -> str:
+    """Tabela de texto: uma linha por dataset."""
+    cabecalho = ("dataset", "colunas", "tipadas", "renomear", "revisar")
+    linhas = [
+        (
+            p.dataset_id,
+            str(len(p.colunas)),
+            f"{p.pct_tipadas:.0f}%",
+            str(len(p.renomeacoes)),
+            str(p.a_revisar),
+        )
+        for p in propostas
+    ]
+    larguras = [
+        max(len(cabecalho[i]), *(len(linha[i]) for linha in linhas))
+        for i in range(len(cabecalho))
+    ]
+
+    def formatar(linha: tuple[str, ...]) -> str:
+        celulas = [linha[0].ljust(larguras[0])] + [
+            linha[i].rjust(larguras[i]) for i in range(1, len(linha))
+        ]
+        return "  ".join(celulas).rstrip()
+
+    saida = [formatar(cabecalho), formatar(tuple("-" * w for w in larguras))]
+    saida += [formatar(linha) for linha in linhas]
+    return "\n".join(saida)
