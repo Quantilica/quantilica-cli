@@ -108,7 +108,7 @@ def no_converter(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_docs_help_lists_commands() -> None:
     result = runner.invoke(app, ["docs", "--help"])
     assert result.exit_code == 0
-    for name in ("check", "schema", "update"):
+    for name in ("check", "schema", "update", "variaveis"):
         assert name in result.output
 
 
@@ -213,3 +213,140 @@ def test_schema_dataset_filter_and_errors(tmp_path: Path) -> None:
         app, ["docs", "schema", "zeta", "--lake", str(lake), "--out", str(out)]
     )
     assert missing.exit_code == 1
+
+
+# --- docs variaveis ------------------------------------------------------------
+
+CONTRATO = """\
+[dataset]
+id = "vendas"
+contract_version = 2
+
+[[coluna]]
+nome = "id_venda"
+nome_na_fonte = ["ID"]
+tipo = "int64"
+descricao = "Identificador da venda."
+
+[[coluna]]
+nome = "valor"
+nome_na_fonte = ["VLR", "vlr"]
+tipo = "float64"
+descricao = "Valor vendido."
+unidade = "R$"
+"""
+
+
+def make_repo_com_contrato(root: Path, contrato: str = CONTRATO) -> Path:
+    repo = make_repo(root)
+    pasta = repo / "src" / "alfa_fetcher" / "contratos"
+    pasta.mkdir(parents=True)
+    (pasta / "vendas.columns.toml").write_text(contrato, encoding="utf-8")
+    return repo
+
+
+def test_variaveis_regenera_a_tabela_e_e_idempotente(tmp_path: Path) -> None:
+    repo = make_repo_com_contrato(tmp_path)
+    page = repo / "docs" / "datasets" / "vendas.md"
+    antes = page.read_text(encoding="utf-8")
+    result = runner.invoke(app, ["docs", "variaveis", str(repo)])
+    assert result.exit_code == 0, result.output
+    assert "vendas: tabela Variáveis atualizada" in result.output
+    depois = page.read_text(encoding="utf-8")
+    assert "| `id_venda` | `ID` | inteiro | Identificador da venda. | — | — |" in depois
+    assert "| `valor` | `VLR` / `vlr` | número | Valor vendido. | R$ | — |" in depois
+    assert "| `id_venda` | ID | int | id | | |" not in depois
+    # o resto da página não muda
+    assert depois.replace(depois.split("## Variáveis")[1].split("##")[0], "") == (
+        antes.replace(antes.split("## Variáveis")[1].split("##")[0], "")
+    )
+    again = runner.invoke(app, ["docs", "variaveis", str(repo)])
+    assert again.exit_code == 0
+    assert "sem mudança" in again.output
+    assert page.read_text(encoding="utf-8") == depois
+
+
+def test_variaveis_usa_o_periodo_do_esquema(tmp_path: Path) -> None:
+    repo = make_repo_com_contrato(tmp_path)
+    schema_path = repo / "docs" / "datasets" / "vendas.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema["colunas"][1].update(periodo_inicio="2021-01", periodo_fim="2026-08")
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+    runner.invoke(app, ["docs", "variaveis", str(repo)])
+    texto = (repo / "docs" / "datasets" / "vendas.md").read_text(encoding="utf-8")
+    assert "| R$ | 2021-01 a 2026-08 |" in texto
+
+
+def test_variaveis_check_nao_grava_e_sai_com_1(tmp_path: Path) -> None:
+    repo = make_repo_com_contrato(tmp_path)
+    page = repo / "docs" / "datasets" / "vendas.md"
+    antes = page.read_text(encoding="utf-8")
+    result = runner.invoke(app, ["docs", "variaveis", str(repo), "--check"])
+    assert result.exit_code == 1
+    assert "difere do contrato" in result.output
+    assert page.read_text(encoding="utf-8") == antes
+    assert runner.invoke(app, ["docs", "variaveis", str(repo)]).exit_code == 0
+    ok = runner.invoke(app, ["docs", "variaveis", str(repo), "--check"])
+    assert ok.exit_code == 0, ok.output
+    assert "em dia" in ok.output
+
+
+def test_variaveis_dataset_inexistente_e_sem_contratos(tmp_path: Path) -> None:
+    repo = make_repo_com_contrato(tmp_path)
+    ruim = runner.invoke(app, ["docs", "variaveis", str(repo), "--dataset", "x"])
+    assert ruim.exit_code == 1
+    assert "sem contrato de colunas para: x" in ruim.output
+    certo = runner.invoke(app, ["docs", "variaveis", str(repo), "--dataset", "vendas"])
+    assert certo.exit_code == 0
+
+    sem = make_repo(tmp_path / "outro")
+    nada = runner.invoke(app, ["docs", "variaveis", str(sem)])
+    assert nada.exit_code == 0
+    assert "Nenhum contrato" in nada.output
+
+
+def test_variaveis_erros_de_pagina_e_esquema(tmp_path: Path) -> None:
+    repo = make_repo_com_contrato(tmp_path)
+    page = repo / "docs" / "datasets" / "vendas.md"
+    original = page.read_text(encoding="utf-8")
+
+    page.write_text(original.replace("## Variáveis", "## Outra"), encoding="utf-8")
+    sem_secao = runner.invoke(app, ["docs", "variaveis", str(repo)])
+    assert sem_secao.exit_code == 1
+    assert "Variáveis" in sem_secao.output
+
+    page.write_text(original, encoding="utf-8")
+    schema = repo / "docs" / "datasets" / "vendas.schema.json"
+    schema.rename(schema.with_name("x.json"))
+    sem_esquema = runner.invoke(app, ["docs", "variaveis", str(repo)])
+    assert sem_esquema.exit_code == 1
+    assert "vendas.schema.json não existe" in sem_esquema.output
+    assert page.read_text(encoding="utf-8") == original
+
+
+def test_variaveis_contrato_invalido(tmp_path: Path) -> None:
+    repo = make_repo_com_contrato(tmp_path, "[dataset\n")
+    result = runner.invoke(app, ["docs", "variaveis", str(repo)])
+    assert result.exit_code == 1
+    assert "contrato de colunas inválido" in result.output
+
+
+def test_check_confere_o_contrato(tmp_path: Path, monkeypatch) -> None:
+    no_converter(monkeypatch)
+    repo = make_repo_com_contrato(tmp_path)
+    # Tabela escrita à mão ('int', 'double'): com contrato, o Tipo vira erro.
+    ruim = runner.invoke(app, ["docs", "check", str(repo)])
+    assert ruim.exit_code == 1
+    assert "Tipo 'int' não confere" in ruim.output
+    assert runner.invoke(app, ["docs", "variaveis", str(repo)]).exit_code == 0
+    bom = runner.invoke(app, ["docs", "check", str(repo)])
+    assert bom.exit_code == 0, bom.output
+    assert "1 com contrato de colunas" in bom.output
+
+
+def test_check_sem_contrato_segue_igual(tmp_path: Path, monkeypatch) -> None:
+    no_converter(monkeypatch)
+    repo = make_repo(tmp_path)
+    result = runner.invoke(app, ["docs", "check", str(repo)])
+    assert result.exit_code == 0, result.output
+    assert "contrato" not in result.output

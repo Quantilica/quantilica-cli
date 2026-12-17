@@ -2,7 +2,8 @@
 
 Ferramentas da norma "Documentação dos dados": ``check`` confere a pasta
 ``docs/`` de um fetcher, ``schema`` grava os esquemas de referência a partir do
-lake e ``update`` reescreve a ficha técnica das páginas.
+lake, ``update`` reescreve a ficha técnica das páginas e ``variaveis`` regenera a
+tabela ``Variáveis`` das páginas a partir do contrato de colunas do dataset.
 
 Dependem do ``quantilica-core`` com o extra ``docs`` (``pyyaml`` e
 ``pyarrow``), importado só quando o comando roda, de modo que ``--help``
@@ -15,10 +16,16 @@ Como o ``check`` descobre o que verificar:
 - datasets: ``datasets()`` do conversor, se o fetcher estiver instalado
   (entry point ``quantilica.lake``); senão os arquivos de ``docs/datasets/``
   (e então a verificação "dataset sem página" não pode falhar).
+
+Contratos de colunas (``src/<pacote>/contratos/<dataset_id>.columns.toml``): o
+``check`` os descobre sozinho e, nos datasets que têm contrato, confere colunas,
+tipos e descrições contra o ``<dataset_id>.schema.json``; ``variaveis`` os usa
+para escrever a tabela ``Variáveis``.
 """
 
 from __future__ import annotations
 
+import json
 import tomllib
 from pathlib import Path
 from typing import Annotated
@@ -28,7 +35,8 @@ from rich.console import Console
 from rich.markup import escape
 
 app = typer.Typer(
-    help="Documentação dos dados dos fetchers: verificar, gerar esquemas e fichas.",
+    help="Documentação dos dados dos fetchers: verificar, gerar esquemas, fichas "
+    "e tabelas de variáveis.",
     no_args_is_help=True,
 )
 
@@ -90,6 +98,14 @@ def _sources_in_pages(docs, repo_dir: Path) -> set[str]:
             continue
         found.add(header.fonte)
     return found
+
+
+def _contar_contratos(docs, repo_dir: Path, datasets: list[str]) -> int:
+    """Quantos dos ``datasets`` têm contrato de colunas (0 se não der para ler)."""
+    try:
+        return len(set(docs.contratos_do_repositorio(repo_dir)) & set(datasets))
+    except (AttributeError, docs.DocFormatError, ValueError):
+        return 0
 
 
 @app.command("check")
@@ -171,9 +187,11 @@ def check(
             highlight=False,
         )
         raise typer.Exit(EXIT_FAILURE)
+    com_contrato = _contar_contratos(docs, repo_dir, datasets)
+    extra = f"; {com_contrato} com contrato de colunas" if com_contrato else ""
     console.print(
         f"[green]✓[/green] {len(datasets)} dataset(s) de {escape(source_id)} "
-        f"documentado(s); {len(warnings)} aviso(s).",
+        f"documentado(s){extra}; {len(warnings)} aviso(s).",
         highlight=False,
     )
 
@@ -267,5 +285,114 @@ def update(
             continue
         state = "atualizada" if changed else "sem mudança"
         console.print(f"[green]✓[/green] {escape(page.name)}: {state}", highlight=False)
+    if failed:
+        raise typer.Exit(EXIT_FAILURE)
+
+
+@app.command("variaveis")
+def variaveis(
+    repo_dir: Annotated[
+        Path,
+        typer.Argument(
+            help="Raiz do repositório do fetcher (a pasta que contém docs/ e src/)",
+            exists=True,
+            file_okay=False,
+        ),
+    ],
+    dataset: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--dataset",
+            help="Dataset a processar (repetível); padrão: todos os que têm contrato",
+        ),
+    ] = None,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Só verifica: não grava e sai com 1 se alguma tabela difere",
+        ),
+    ] = False,
+) -> None:
+    """Regenera a tabela Variáveis das páginas a partir do contrato de colunas.
+
+    Para cada contrato do fetcher (``src/<pacote>/contratos/<id>.columns.toml``)
+    reescreve a tabela de ``docs/datasets/<id>.md`` usando o ``<id>.schema.json``
+    ao lado (para o período de cada coluna); o resto da página fica como está.
+    """
+    docs = _import_docs()
+    if not hasattr(docs, "gerar_tabela_variaveis"):
+        raise _fail(
+            "este quantilica-core não traz a tabela Variáveis derivada do contrato; "
+            "atualize o quantilica-core."
+        )
+    try:
+        contratos = docs.contratos_do_repositorio(repo_dir)
+    except (docs.DocFormatError, ValueError) as exc:
+        raise _fail(f"contrato de colunas inválido: {exc}") from None
+
+    wanted = sorted(contratos)
+    if dataset:
+        unknown = sorted(set(dataset) - set(contratos))
+        if unknown:
+            raise _fail(
+                f"sem contrato de colunas para: {', '.join(unknown)} "
+                f"(contratos: {', '.join(wanted) or 'nenhum'})."
+            )
+        wanted = sorted(set(dataset))
+    if not wanted:
+        console.print(
+            f"[dim]Nenhum contrato de colunas em {escape(str(repo_dir))}/src/*/"
+            "contratos/; nada a fazer.[/dim]",
+            highlight=False,
+        )
+        return
+
+    folder = _datasets_dir(repo_dir)
+    failed = 0
+    for dataset_id in wanted:
+        page = folder / f"{dataset_id}.md"
+        schema_path = folder / f"{dataset_id}.schema.json"
+        try:
+            if not page.is_file():
+                raise ValueError(f"página {page.name} não existe")
+            if not schema_path.is_file():
+                raise ValueError(
+                    f"{schema_path.name} não existe (gere com 'quantilica docs schema')"
+                )
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            table = docs.gerar_tabela_variaveis(contratos[dataset_id], schema)
+            text = page.read_text(encoding="utf-8")
+            new_text = docs.atualizar_variaveis(text, table)
+        except (OSError, ValueError, docs.DocFormatError) as exc:
+            # json.JSONDecodeError é ValueError.
+            err_console.print(
+                f"[red]erro[/red] {escape(dataset_id)}: {escape(str(exc))}",
+                highlight=False,
+            )
+            failed += 1
+            continue
+        differs = new_text != text
+        if check:
+            if differs:
+                console.print(
+                    f"[red]✗[/red] {escape(dataset_id)}: tabela Variáveis difere do "
+                    "contrato (rode 'quantilica docs variaveis')",
+                    highlight=False,
+                )
+                failed += 1
+            else:
+                console.print(
+                    f"[green]✓[/green] {escape(dataset_id)}: tabela Variáveis em dia",
+                    highlight=False,
+                )
+            continue
+        if differs:
+            page.write_text(new_text, encoding="utf-8")
+        state = "atualizada" if differs else "sem mudança"
+        console.print(
+            f"[green]✓[/green] {escape(dataset_id)}: tabela Variáveis {state}",
+            highlight=False,
+        )
     if failed:
         raise typer.Exit(EXIT_FAILURE)
