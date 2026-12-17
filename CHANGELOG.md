@@ -7,6 +7,11 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Adicionado
+
+- **`quantilica lake propor-contrato SOURCE`**: rascunha o contrato de colunas de cada dataset de uma fonte, só lendo o lake. Para cada dataset lê o rodapé e uma amostra (`--amostra`, padrão 50000 linhas; `--maior-arquivo-mb`, padrão 256, nunca carrega inteiro um arquivo maior) do Parquet mais recente e grava `<dataset>.columns.toml` (contrato com `contract_version = 2`) e `<dataset>.renomeacoes.json` (`{"dataset_id", "fonte", "renomeacoes": [{"de", "para"}]}`, só as colunas que mudam de nome), mais um resumo no terminal (colunas, percentual já tipado, nomes a mudar, colunas a revisar). Nome pelo glossário (casamento exato e único) ou normalizado; tipo preservado quando o Parquet já é tipado e inferido da amostra quando é texto (datas `dmy`/`ymd`/`aaaamm`/`mmm-aaaa`, instantes, flags, inteiros fora de nomes de código, decimais com vírgula ou ponto, `decimal(p,s)` para valores com casas fixas); sentinelas frequentes são declaradas. Cada decisão leva o motivo num comentário e a dúvida em `# REVISAR`; o rascunho é verificado com `DataContract.check_definition()`. `--lake` aceita `QUANTILICA_LAKE_DIR`; `--out` dentro do lake é recusado. Exige o extra `lake` com um `quantilica-analytics` que traga o contrato tipado.
+- **`lake audit --colunas/--no-colunas`** (padrão desligado) e **`--cast-nulls-max-frac`** (padrão 0,001): repassam ao motor as checagens de colunas (nome fora do padrão, tipo proibido, tipo instável entre arquivos, divergência do contrato e `quantilica.cast_nulls` acima do limite). As categorias novas aparecem no resumo e no JSON como as demais; `schema_version_ausente` é informativa e não reprova a saída. Com um `quantilica-analytics` sem as checagens, `--colunas` avisa que pede uma versão mais nova.
+
 ## [0.36.0] - 2026-12-15
 
 ### Alterado

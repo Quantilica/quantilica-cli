@@ -152,6 +152,9 @@ quantilica lake build --input /dados/vigente --lake /dados/lake --workers 4 --me
 
 # 3. auditoria: rodapés, proveniência (sha256), cobertura, estrutura e leitores
 quantilica lake audit --lake /dados/lake --input /dados/vigente --json-file auditoria.json
+
+# 4. (opcional) rascunho do contrato de colunas de uma fonte, a partir do lake
+quantilica lake propor-contrato tesouro-direto --lake /dados/lake --out contratos/
 ```
 
 - `select` só precisa do `quantilica-core`. `build` e `audit` usam o
@@ -165,6 +168,42 @@ quantilica lake audit --lake /dados/lake --input /dados/vigente --json-file audi
   sai em stderr.
 - `audit` sai com 0 se o lake for aprovado e com 1 se houver achados. `--json` imprime
   o relatório em JSON no stdout (o andamento fica em stderr); `--json-file ARQ` o grava.
+- `audit --colunas` confere também as colunas (nome fora do padrão `^[a-z][a-z0-9_]*$`,
+  tipo proibido, tipo instável entre arquivos, divergência do contrato e falhas de cast
+  acima de `--cast-nulls-max-frac`, padrão 0,001). Vem desligado. As categorias novas
+  entram no resumo como as demais; `schema_version_ausente` (Parquet gravado antes do
+  rodapé de versão) é só informativa e não reprova a saída.
 - `--ledger ARQ` (opcional, só em `audit`) confere a proveniência também contra uma
   exportação do ledger; sem ele, a conferência usa o `sha256` dos manifestos ou do
   próprio arquivo.
+
+### Rascunho de contrato de colunas
+
+`quantilica lake propor-contrato SOURCE` lê o lake (sem escrever nele) e rascunha, para
+cada dataset da fonte, o contrato de colunas em TOML e o mapa de renomeação:
+
+```bash
+quantilica lake propor-contrato cvm --dataset fi-inf-diario --lake /dados/lake --out contratos/
+```
+
+- Opções: `--dataset ID` (repetível ou separado por vírgula; padrão: todos da fonte),
+  `--lake DIR` (padrão: `QUANTILICA_LAKE_DIR`), `--out DIR` (padrão: `contratos-propostos`,
+  nunca dentro do lake), `--amostra N` (padrão 50000 linhas) e `--maior-arquivo-mb N`
+  (padrão 256: acima disso o Parquet só é lido por row groups pequenos, nunca inteiro).
+- Por dataset sai `<dataset>.columns.toml` e `<dataset>.renomeacoes.json`
+  (`{"dataset_id", "fonte", "renomeacoes": [{"de", "para"}]}`, só as colunas que mudam de
+  nome), mais um resumo no terminal: colunas, percentual já tipado no lake, nomes a mudar
+  e colunas a revisar.
+- A amostra vem do Parquet mais recente (primeiro e último row group); colunas que só
+  existem em arquivos antigos são amostradas de um deles. Os intervalos dos inteiros vêm
+  das estatísticas do rodapé.
+- O nome proposto é o do glossário quando o casamento é exato e único; senão, o nome
+  normalizado (snake_case ASCII). Prefixos como `co_` e `nu_` não são traduzidos: ficam
+  marcados para dar nome descritivo. O tipo preserva o que o Parquet já tem; para texto,
+  testa datas (`dmy`, `ymd`, `aaaamm`, `mmm-aaaa`), instantes, flags (S/N, Sim/Não, 0/1,
+  true/false), inteiros (sem zero à esquerda e fora dos nomes de código), decimais (vírgula
+  ou ponto) e declara como `sentinelas` os valores suspeitos frequentes (`-`, `N/D`...).
+- É um **rascunho**: cada coluna traz o motivo das decisões em comentários `# ...` e as
+  dúvidas em `# REVISAR`; `descricao` vem vazia. Sigilo (`x`, `*`) pode ser legenda e não
+  nulo. O rascunho já passa em `DataContract.from_toml(...).check_definition()`, mas só
+  deve ser usado depois da revisão. Exige o extra `lake`.

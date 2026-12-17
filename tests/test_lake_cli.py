@@ -29,10 +29,10 @@ def _need(module: str) -> None:
 # --- ajuda: funciona sem o analytics -------------------------------------------
 
 
-def test_lake_help_lists_the_three_commands() -> None:
+def test_lake_help_lists_the_commands() -> None:
     result = runner.invoke(app, ["lake", "--help"])
     assert result.exit_code == 0
-    for name in ("select", "build", "audit"):
+    for name in ("select", "build", "audit", "propor-contrato"):
         assert name in _plain(result.output)
 
 
@@ -70,6 +70,8 @@ def test_lake_help_lists_the_three_commands() -> None:
                 "--exceptions",
                 "--rehash",
                 "--workers",
+                "--colunas",
+                "--cast-nulls-max-frac",
                 "--json",
                 "--json-file",
             ],
@@ -77,7 +79,7 @@ def test_lake_help_lists_the_three_commands() -> None:
     ],
 )
 def test_command_help_has_every_option(command: str, options: list[str]) -> None:
-    result = runner.invoke(app, ["lake", command, "--help"], terminal_width=200)
+    result = runner.invoke(app, ["lake", command, "--help"], env={"COLUMNS": "200"})
     assert result.exit_code == 0
     for option in options:
         assert option in _plain(result.output)
