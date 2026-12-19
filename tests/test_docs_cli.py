@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -350,3 +351,41 @@ def test_check_sem_contrato_segue_igual(tmp_path: Path, monkeypatch) -> None:
     result = runner.invoke(app, ["docs", "check", str(repo)])
     assert result.exit_code == 0, result.output
     assert "contrato" not in result.output
+
+
+def test_variaveis_legenda_opt_in_idempotente_e_preserva_a_intro(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo_com_contrato(tmp_path)
+    page = repo / "docs" / "datasets" / "vendas.md"
+    sem = runner.invoke(app, ["docs", "variaveis", str(repo)])
+    assert sem.exit_code == 0, sem.output
+    sem_legenda = page.read_text(encoding="utf-8")
+    assert "gerado:legenda-variaveis" not in sem_legenda
+    com = runner.invoke(app, ["docs", "variaveis", str(repo), "--legenda"])
+    assert com.exit_code == 0, com.output
+    assert "atualizada" in com.output
+    texto = page.read_text(encoding="utf-8")
+    assert texto.count("<!-- gerado:legenda-variaveis -->") == 1
+    assert "**Tipo**" in texto and "**Nulos**" in texto
+    assert "Unidade / códigos" in texto.split("gerado:legenda-variaveis")[1]
+    # a tabela e o resto da página ficam iguais; só o bloco entrou
+    sem_bloco = re.sub(
+        r"<!-- gerado:legenda-variaveis -->.*?<!-- /gerado:legenda-variaveis -->",
+        "",
+        texto,
+        flags=re.DOTALL,
+    )
+    assert sem_bloco.split() == sem_legenda.split()
+    again = runner.invoke(app, ["docs", "variaveis", str(repo), "--legenda"])
+    assert "sem mudança" in again.output
+    assert page.read_text(encoding="utf-8") == texto
+    # sem --legenda o bloco existente não é tocado e --check segue em dia
+    plain = runner.invoke(app, ["docs", "variaveis", str(repo), "--check"])
+    assert plain.exit_code == 0, plain.output
+    assert page.read_text(encoding="utf-8") == texto
+    # --legenda --check acusa a página sem legenda
+    page.write_text(sem_legenda, encoding="utf-8")
+    ck = runner.invoke(app, ["docs", "variaveis", str(repo), "--legenda", "--check"])
+    assert ck.exit_code == 1
+    assert page.read_text(encoding="utf-8") == sem_legenda

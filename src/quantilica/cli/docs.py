@@ -3,7 +3,8 @@
 Ferramentas da norma "Documentação dos dados": ``check`` confere a pasta
 ``docs/`` de um fetcher, ``schema`` grava os esquemas de referência a partir do
 lake, ``update`` reescreve a ficha técnica das páginas e ``variaveis`` regenera a
-tabela ``Variáveis`` das páginas a partir do contrato de colunas do dataset.
+tabela ``Variáveis`` das páginas (e, com ``--legenda``, o texto que a explica) a
+partir do contrato de colunas do dataset.
 
 Dependem do ``quantilica-core`` com o extra ``docs`` (``pyyaml`` e
 ``pyarrow``), importado só quando o comando roda, de modo que ``--help``
@@ -313,17 +314,33 @@ def variaveis(
             help="Só verifica: não grava e sai com 1 se alguma tabela difere",
         ),
     ] = False,
+    legenda: Annotated[
+        bool,
+        typer.Option(
+            "--legenda/--no-legenda",
+            help="Também escreve (ou atualiza) a legenda da seção, derivada do "
+            "contrato, logo abaixo do título; a introdução escrita à mão fica",
+        ),
+    ] = False,
 ) -> None:
     """Regenera a tabela Variáveis das páginas a partir do contrato de colunas.
 
     Para cada contrato do fetcher (``src/<pacote>/contratos/<id>.columns.toml``)
     reescreve a tabela de ``docs/datasets/<id>.md`` usando o ``<id>.schema.json``
     ao lado (para o período de cada coluna); o resto da página fica como está.
+    Com ``--legenda`` o texto que explica as colunas (nome no lake e na fonte,
+    tipo, nulos, unidade e período) entra entre marcadores logo abaixo do título
+    da seção; sem a opção, um bloco de legenda já existente não é tocado.
     """
     docs = _import_docs()
     if not hasattr(docs, "gerar_tabela_variaveis"):
         raise _fail(
             "este quantilica-core não traz a tabela Variáveis derivada do contrato; "
+            "atualize o quantilica-core."
+        )
+    if legenda and not hasattr(docs, "gerar_legenda_variaveis"):
+        raise _fail(
+            "este quantilica-core não gera a legenda da seção Variáveis; "
             "atualize o quantilica-core."
         )
     try:
@@ -363,7 +380,10 @@ def variaveis(
             schema = json.loads(schema_path.read_text(encoding="utf-8"))
             table = docs.gerar_tabela_variaveis(contratos[dataset_id], schema)
             text = page.read_text(encoding="utf-8")
-            new_text = docs.atualizar_variaveis(text, table)
+            texto_legenda = (
+                docs.gerar_legenda_variaveis(contratos[dataset_id]) if legenda else None
+            )
+            new_text = docs.atualizar_variaveis(text, table, texto_legenda)
         except (OSError, ValueError, docs.DocFormatError) as exc:
             # json.JSONDecodeError é ValueError.
             err_console.print(
