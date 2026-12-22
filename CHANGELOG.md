@@ -7,6 +7,12 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-22
+
+### Alterado
+
+- Pisos de `quantilica-core` sobem para `>=0.38.0` (inclui o extra `docs`) e de `quantilica-analytics` (extra `lake`) para `>=0.24.0`.
+
 ### Adicionado
 
 - **`quantilica docs variaveis --legenda`** (opt-in): além da tabela, escreve logo abaixo do título da seção `Variáveis` um texto curto derivado do contrato de colunas (`gerar_legenda_variaveis` do `quantilica-core`) que explica as colunas: nome no lake e na fonte, tipo declarado, nulos e sentinelas, unidade e período. O texto fica entre marcadores `<!-- gerado:legenda-variaveis -->`; a introdução escrita à mão não é tocada, o comando é idempotente e, sem `--legenda`, um bloco já existente fica como está. Com `--check`, `--legenda` também acusa a página sem a legenda. Exige um `quantilica-core` com `gerar_legenda_variaveis`.
