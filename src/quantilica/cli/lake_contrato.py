@@ -371,7 +371,9 @@ def _desempatar_por_comprimento(
 
 def _chave(texto: str) -> str:
     """Chave de casamento do contrato (sem caixa, acento nem pontuação)."""
-    from quantilica.analytics.lake_nomes import chave_de_casamento
+    from quantilica.analytics.lake_nomes import (  # type: ignore[import-not-found]
+        chave_de_casamento,
+    )
 
     return chave_de_casamento(texto)
 
@@ -1145,9 +1147,16 @@ def propor_dataset(
     maior_mb: int = MAIOR_ARQUIVO_MB,
 ) -> PropostaDataset:
     """Rascunho de contrato do dataset ``fonte/dataset_id`` (só lê o lake)."""
-    from quantilica.analytics import lake_nomes as nomes_mod
-    from quantilica.analytics.lake_nomes import RESERVADOS, tipo_logico_de_arrow
-    from quantilica.analytics.schema import DataContract
+    from quantilica.analytics import (  # type: ignore[import-not-found]
+        lake_nomes as nomes_mod,
+    )
+    from quantilica.analytics.lake_nomes import (  # type: ignore[import-not-found]
+        RESERVADOS,
+        tipo_logico_de_arrow,
+    )
+    from quantilica.analytics.schema import (  # type: ignore[import-not-found]
+        DataContract,
+    )
 
     pasta = lake / fonte / dataset_id
     arquivos = _parquets(pasta)
