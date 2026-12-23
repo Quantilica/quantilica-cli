@@ -122,10 +122,13 @@ def _rodar(mundo: Path, *args: str) -> tuple[dict, str, str]:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["NO_COLOR"] = "1"
     env["TERM"] = "dumb"
+    # no Windows a saída do filho sai na página de código do console: fixa UTF-8 dos dois lados
+    env["PYTHONUTF8"] = "1"
     r = subprocess.run(
         [sys.executable, "-c", _RUNNER, *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=120,
         env=env,
     )
