@@ -7,6 +7,10 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Alterado
+
+- **Plugins carregados sob demanda**: `quantilica --version`, `quantilica <fonte> ...` e `quantilica <comando> ...` importam só o plugin invocado (a fonte é achada pelo id canônico ou pelo nome do entry point, sem `ep.load()`); a ajuda de topo e os apelidos de fonte seguem carregando todos os plugins, como antes. `--version` cai de ~5 s para menos de 1 s. Um plugin que falha ao importar continua sendo avisado e não impede os outros.
+
 ## [0.37.0] - 2026-12-22
 
 ### Alterado

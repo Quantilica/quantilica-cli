@@ -8,10 +8,11 @@ from importlib.metadata import entry_points
 from typing import Annotated
 
 import typer
-from quantilica.core.registry import FetcherInfo
+from quantilica.core.registry import DISTRIBUICAO_SUFIXO, FetcherInfo
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.table import Table
+from typer.core import TyperGroup
 
 from quantilica.cli import __version__
 from quantilica.cli.docs import app as docs_app
@@ -33,10 +34,81 @@ from quantilica.cli.sources import (
 FETCHER_GROUP = "quantilica.fetchers"
 COMMAND_GROUP = "quantilica.commands"
 
+
+class _LazyPluginsGroup(TyperGroup):
+    """Grupo raiz que só importa o plugin quando o subcomando é invocado.
+
+    Os nomes que o usuário digita (id canônico, nome do entry point, nome de um
+    comando) saem dos metadados dos entry points, sem ``ep.load()``; só o plugin
+    pedido é importado. Quando o nome não é nenhum desses (um apelido, que só o
+    ``FetcherInfo`` de cada plugin conhece) ou quando a lista de comandos é
+    pedida (``--help`` de topo, completions), todos os plugins são carregados e
+    montados como sempre foram, com as mesmas regras de precedência e avisos.
+    """
+
+    _tudo_carregado = False
+
+    def get_command(self, ctx, cmd_name):  # type: ignore[no-untyped-def]
+        cmd = super().get_command(ctx, cmd_name)
+        if cmd is not None or self._tudo_carregado:
+            return cmd
+        achado, cmd = self._carregar_um(cmd_name)
+        if not achado:
+            self._carregar_todos()
+            cmd = super().get_command(ctx, cmd_name)
+        return cmd
+
+    def list_commands(self, ctx):  # type: ignore[no-untyped-def]
+        self._carregar_todos()
+        return super().list_commands(ctx)
+
+    def _carregar_um(self, name: str):  # type: ignore[no-untyped-def]
+        """Carrega só o plugin que responde por ``name``: ``(achado, comando)``.
+
+        ``achado`` é ``False`` quando nenhum entry point responde pelo nome (o
+        chamador então tenta os apelidos); um plugin que falha ao importar conta
+        como achado, com o aviso de sempre e sem comando.
+        """
+        ep = next(
+            (e for e in entry_points(group=COMMAND_GROUP) if e.name == name), None
+        )
+        if ep is None:
+            eps = list(entry_points(group=FETCHER_GROUP))
+            ep = next((e for e in eps if _nome_canonico(e) == name), None) or next(
+                (e for e in eps if e.name == name), None
+            )
+        if ep is None:
+            return False, None
+        plugin_app = _load_one(ep)
+        if plugin_app is None:
+            return True, None
+        info = _declared_info(plugin_app)
+        hidden = info is not None and info.id != name
+        scratch = typer.Typer(add_completion=False)
+        scratch.add_typer(plugin_app, name=name, hidden=hidden)
+        cmd = typer.main.get_command(scratch).commands[name]  # type: ignore[attr-defined]
+        self.commands[name] = cmd
+        return True, cmd
+
+    def _carregar_todos(self) -> None:
+        if self._tudo_carregado:
+            return
+        self._tudo_carregado = True
+        scratch = typer.Typer(add_completion=False)
+        _register_plugins(scratch)
+        if not scratch.registered_groups:
+            return
+        mounted = typer.main.get_command(scratch).commands  # type: ignore[attr-defined]
+        for name in mounted:
+            self.commands.pop(name, None)
+        self.commands.update(mounted)
+
+
 app = typer.Typer(
     name="quantilica",
     help="Quantilica — ferramentas de dados abertos brasileiros.",
     no_args_is_help=True,
+    cls=_LazyPluginsGroup,
 )
 app.add_typer(docs_app, name="docs")
 app.add_typer(lake_app, name="lake")
@@ -53,16 +125,36 @@ app.command("health")(cmd_health)
 console = Console()
 
 
+def _load_one(ep) -> typer.Typer | None:  # type: ignore[no-untyped-def]
+    try:
+        return ep.load()
+    except Exception as exc:
+        console.print(
+            f"[yellow]Aviso:[/yellow] falha ao carregar plugin '{ep.name}': {exc}"
+        )
+        return None
+
+
 def _load_plugins(group: str) -> dict[str, typer.Typer]:
     plugins: dict[str, typer.Typer] = {}
     for ep in entry_points(group=group):
-        try:
-            plugins[ep.name] = ep.load()
-        except Exception as exc:
-            console.print(
-                f"[yellow]Aviso:[/yellow] falha ao carregar plugin '{ep.name}': {exc}"
-            )
+        plugin_app = _load_one(ep)
+        if plugin_app is not None:
+            plugins[ep.name] = plugin_app
     return plugins
+
+
+def _nome_canonico(ep) -> str:  # type: ignore[no-untyped-def]
+    """Id canônico do fetcher sem importá-lo: o nome da distribuição sem ``-fetcher``.
+
+    É a convenção que o registro impõe (``distribuicao_esperada``); um entry
+    point de distribuição fora dela segue com o nome do próprio entry point.
+    """
+    dist = getattr(ep, "dist", None)
+    nome = getattr(dist, "name", None) or ""
+    if nome.endswith(DISTRIBUICAO_SUFIXO) and len(nome) > len(DISTRIBUICAO_SUFIXO):
+        return nome[: -len(DISTRIBUICAO_SUFIXO)]
+    return ep.name
 
 
 def _declared_info(plugin_app: typer.Typer) -> FetcherInfo | None:
@@ -78,7 +170,11 @@ def _warn(message: str) -> None:
     sys.stderr.write(f"Aviso: {message}\n")
 
 
-def _mount_fetchers(plugins: dict[str, typer.Typer], reserved: set[str]) -> None:
+def _mount_fetchers(
+    plugins: dict[str, typer.Typer],
+    reserved: set[str],
+    target: typer.Typer | None = None,
+) -> None:
     """Monta um subcomando visível por fetcher e os apelidos como ocultos.
 
     O nome visível é o id canônico (``info.id``); plugin sem ``info`` declarado
@@ -86,15 +182,16 @@ def _mount_fetchers(plugins: dict[str, typer.Typer], reserved: set[str]) -> None
     subcomandos ocultos para o mesmo Typer. Precedência: embutidos > ids
     canônicos > nomes de entry point > apelidos. Apelido que colide com um
     nome de precedência maior, ou que dois plugins reivindicam, não é montado
-    (aviso em stderr); nunca derruba o CLI.
+    (aviso em stderr); nunca derruba o CLI. Monta em ``target`` (padrão: ``app``).
     """
+    root = app if target is None else target
     taken = set(reserved)
     canonical: dict[str, typer.Typer] = {}
     for ep_name, plugin_app in sorted(plugins.items()):
         info = _declared_info(plugin_app)
         name = info.id if info is not None else ep_name
         canonical.setdefault(name, plugin_app)
-        app.add_typer(plugin_app, name=name)
+        root.add_typer(plugin_app, name=name)
     taken |= set(canonical)
 
     def claim(tier: list[tuple[str, str, typer.Typer, str]]) -> None:
@@ -118,7 +215,7 @@ def _mount_fetchers(plugins: dict[str, typer.Typer], reserved: set[str]) -> None
                 )
                 warned.add(name)
             else:
-                app.add_typer(plugin_app, name=name, hidden=True)
+                root.add_typer(plugin_app, name=name, hidden=True)
         taken.update(n for n, o, _, _ in tier if len(owners[n]) == 1)
 
     eps_tier: list[tuple[str, str, typer.Typer, str]] = []
@@ -140,19 +237,16 @@ def _mount_fetchers(plugins: dict[str, typer.Typer], reserved: set[str]) -> None
         claim(tier)
 
 
-def _register_plugins() -> None:
+def _register_plugins(target: typer.Typer) -> None:
     # Fetchers e comandos ficam na raiz: `quantilica <nome>`.
     commands = _load_plugins(COMMAND_GROUP)
     reserved = {
         "docs", "lake", "manifests", "registry", "sources",
         "install", "uninstall", "doctor", "health", "list-sources",
     } | set(commands)  # fmt: skip
-    _mount_fetchers(_load_plugins(FETCHER_GROUP), reserved)
+    _mount_fetchers(_load_plugins(FETCHER_GROUP), reserved, target)
     for name, plugin_app in commands.items():
-        app.add_typer(plugin_app, name=name)
-
-
-_register_plugins()
+        target.add_typer(plugin_app, name=name)
 
 
 def _version_callback(value: bool) -> None:
