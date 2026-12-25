@@ -593,9 +593,11 @@ def test_sync_has_no_host_memory(tmp_path: Path, monkeypatch):
     app, wire = _fail_fast_app(_connect_error)
     downloaded, total, errors = app.download_datasets(_entries(6), tmp_path, workers=1)
     assert (downloaded, total, len(errors)) == (0, 6, 6)
-    # cada arquivo gasta o próprio orçamento (2 HEADs) e tenta o download
-    assert all(m == "HEAD" for m in wire.methods)
-    assert len(wire.methods) > 12
+    # cada arquivo gasta o próprio orçamento (2 HEADs) e tenta o download. A partir
+    # do quantilica-core 0.39 o HEAD de frescor do download que esgota não aborta
+    # mais: segue para o GET (antes, só HEADs); o teste vale para as duas versões.
+    assert set(wire.methods) <= {"HEAD", "GET"}
+    assert wire.methods.count("HEAD") > 12
 
 
 def test_retry_after_is_capped_by_the_probe_retry_delay(tmp_path: Path, monkeypatch):
