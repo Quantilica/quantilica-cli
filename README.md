@@ -175,7 +175,8 @@ quantilica lake propor-contrato tesouro-direto --lake /dados/lake --out contrato
   rodapé de versão) é só informativa e não reprova a saída.
 - `audit --dominios` confere os domínios declarados nos contratos de colunas: cada
   `dominio` (e item de `dominios_agrupamento`) `<dataset>/<tabela>` tem de existir no
-  lake, o dataset de domínio e a tabela dentro dele. O achado `dominio_inexistente`
+  lake: o dataset de domínio, no esquema de domínio (`tabela`, `tipo_tabela`, `codigo`,
+  `rotulo`, `nivel`, `data_inicio_vigencia`, `data_fim_vigencia`), e a tabela dentro dele. O achado `dominio_inexistente`
   **reprova** a saída (um vínculo quebrado faria a rotulagem devolver tudo nulo). Os
   contratos vêm do pacote do conversor de cada fonte (`contratos/*.columns.toml`) e de
   `--contratos ARQ|PASTA|REPO` (repetível). Vem desligado; só lê o TOML, não precisa de
@@ -226,16 +227,29 @@ juntados. Lê o dataset `dominio-colunas` da fonte para saber qual tabela de dom
 quantilica lake rotular datasus sim-do --lake /dados/lake
 # um ano, duas colunas, em CSV
 quantilica lake rotular datasus sim-do -p ano=2022 -c sexo,racacor -o do-2022.csv
-# domínio como era em 2005 (vigência), mais as faixas de agrupamento
+# domínio como era em 2005 (vigência), mais os domínios não principais
 quantilica lake rotular datasus sim-do -p ano=2005 --data-referencia 2005-06-01 --agrupamentos -o do.parquet
+# CID hierárquico: todos os níveis (causa_rotulo_n0 = capítulo ... _n<k> = o mais específico)
+quantilica lake rotular datasus sim-do -p ano=2022 -c causabas --niveis -o do.parquet
+# vigência pela data de cada linha
+quantilica lake rotular datasus sih-rd -p ano=2022 --data-da-linha dt_inter -o rd.parquet
 ```
 
 - O código original permanece; o rótulo entra numa coluna nova **logo depois dele**:
   `sexo` ganha `sexo_rotulo`. Um domínio de agrupamento (ou um segundo domínio da mesma
   coluna) vira `<coluna>_<tabela>`. Nome já existente no dataset é erro.
+- **Principal × não principal:** o que separa os dois é a coluna `principal` do
+  `dominio-colunas` (o `dominio` do contrato é principal; os `dominios_agrupamento`, não),
+  nunca o `tipo_tabela` da tabela: uma tabela principal pode ser `agrupamento` (CID e
+  outras hierárquicas) e é rotulada do mesmo jeito.
+- **Níveis:** uma tabela hierárquica tem uma linha por nível (chave: tabela, codigo,
+  nivel, vigência; 0 = o mais amplo). `<coluna>_rotulo` traz o do nível mais específico
+  (maior `nivel`) e a saída nunca tem mais linhas que a entrada. `--niveis` acrescenta
+  `<coluna>_rotulo_n0`, `_n1`... até o maior nível da tabela, logo depois do rótulo.
 - Opções: `--lake DIR` (padrão: `QUANTILICA_LAKE_DIR`), `-c/--coluna` (repetível ou com
   vírgulas; padrão: todas as que o `dominio-colunas` liga a um domínio),
-  `--agrupamentos` (por padrão só `tipo_tabela = rotulo`), `--data-referencia AAAA-MM-DD`,
+  `--agrupamentos` (inclui os domínios não principais; padrão: só o principal),
+  `--niveis`, `--data-referencia AAAA-MM-DD`, `--data-da-linha COLUNA`,
   `-p/--particao CHAVE=VALOR` (repetível; `ano=2021,2022` vale como "um destes"),
   `-n/--limite N`, `-o/--saida ARQ` (`.parquet` ou `.csv` pela extensão, ou `--formato`;
   nunca dentro do lake) e `--tudo`.
@@ -243,10 +257,19 @@ quantilica lake rotular datasus sim-do -p ano=2005 --data-referencia 2005-06-01 
   `--limite`, o comando recusa (materializaria o dataset inteiro): confirme com `--tudo`.
 - Vigência: por padrão vale a linha do domínio sem `data_fim_vigencia`. Com
   `--data-referencia`, a linha cuja vigência contém a data (início nulo = desde sempre,
-  fim nulo = aberta); havendo mais de uma, a de início mais recente.
-- `posicao`/`tamanho` do vínculo (1-based) valem quando só parte do valor é o código. O
+  fim nulo = aberta); havendo mais de uma por nível, a de início mais recente.
+  `--data-da-linha COLUNA` escolhe a vigência pela data (coluna `date` ou texto
+  `AAAA-MM-DD`) de cada linha: data nula usa o vigente; não combina com
+  `--data-referencia` e é mais lento (uma subconsulta por linha e rótulo).
+- `posicao`/`tamanho` do vínculo (1-based) valem quando só parte do valor é o código.
+  Com `posicao` e sem `tamanho`, o tamanho é o comprimento máximo do `codigo` da tabela
+  de domínio (`A000` casa com o código `A00`), não "até o fim do valor". O
   valor e o `codigo` do domínio são comparados como texto, sem espaços nas pontas: uma
   coluna inteira que perdeu o zero à esquerda não casa com o código `01`.
 - Código sem rótulo fica com rótulo nulo; o comando informa, por coluna de rótulo, quantos
   códigos (não vazios) ficaram sem rótulo (stderr). Código nulo ou vazio não é contado.
   Exige o extra `lake`.
+- O destino de cada vínculo tem de estar no esquema de domínio da mesma fonte
+  (`tabela`, `tipo_tabela`, `codigo`, `rotulo`, `nivel`, `data_inicio_vigencia`,
+  `data_fim_vigencia`) e conter a tabela; senão o comando sai com erro de uso dizendo a
+  coluna, o alvo e o que falta.

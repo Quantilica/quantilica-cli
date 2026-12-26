@@ -103,15 +103,16 @@ class Vinculo:
     coluna: str
     dominio_dataset: str
     dominio_tabela: str
-    tipo_tabela: str
+    tipo_tabela: str | None
     posicao: int | None
     tamanho: int | None
     principal: bool
 
     @property
     def nome_rotulo(self) -> str:
-        """Nome da coluna de rótulo: ``<coluna>_rotulo`` para o domínio principal."""
-        if self.principal and self.tipo_tabela == TIPO_ROTULO:
+        """Nome da coluna de rótulo: ``<coluna>_rotulo`` para o domínio principal;
+        ``<coluna>_<tabela>`` para os não principais."""
+        if self.principal:
             return f"{self.coluna}{SUFIXO_ROTULO}"
         return f"{self.coluna}_{self.dominio_tabela}"
 
@@ -138,13 +139,7 @@ def ler_vinculos(lake: Path, fonte: str, dataset: str) -> list[Vinculo]:
                 f"DESCRIBE SELECT * FROM {_leitura(arquivos)}"
             ).fetchall()
         }
-        faltam = {
-            "dataset",
-            "coluna",
-            "dominio_dataset",
-            "dominio_tabela",
-            "tipo_tabela",
-        } - cols
+        faltam = {"dataset", "coluna", "dominio_dataset", "dominio_tabela"} - cols
         if faltam:
             raise DominioErro(
                 f"{fonte}/{DOMINIO_COLUNAS} sem as colunas {', '.join(sorted(faltam))}"
@@ -154,8 +149,9 @@ def ler_vinculos(lake: Path, fonte: str, dataset: str) -> list[Vinculo]:
             return _ident(nome) if nome in cols else padrao
 
         principal = opcional("principal", "TRUE")
+        tipo = opcional("tipo_tabela", "NULL")
         linhas = con.execute(
-            f"SELECT coluna, dominio_dataset, dominio_tabela, tipo_tabela, "
+            f"SELECT coluna, dominio_dataset, dominio_tabela, {tipo}, "
             f"{opcional('posicao', 'NULL')}, {opcional('tamanho', 'NULL')}, "
             f"{principal} FROM {_leitura(arquivos)} WHERE dataset = ? "
             f"ORDER BY coluna, {principal} DESC NULLS LAST, dominio_tabela",
@@ -168,7 +164,7 @@ def ler_vinculos(lake: Path, fonte: str, dataset: str) -> list[Vinculo]:
             coluna=str(c),
             dominio_dataset=str(dd),
             dominio_tabela=str(dt),
-            tipo_tabela=str(tt),
+            tipo_tabela=str(tt) if tt is not None else None,
             posicao=int(p) if p is not None else None,
             tamanho=int(t) if t is not None else None,
             principal=bool(pr) if pr is not None else True,
@@ -187,20 +183,142 @@ def _filtro_vigencia(referencia: date | None) -> str:
     )
 
 
-def _subconsulta_dominio(
-    arquivos: Sequence[Path], v: Vinculo, referencia: date | None
-) -> str:
-    """Um rótulo por código: entre as linhas vigentes, a de início mais recente."""
+def _vigencia_da_linha(coluna: str) -> str:
+    """Vigência pela data da coluna ``coluna`` da linha de dados (alias ``d``)."""
+    dt = f"TRY_CAST(d.{_ident(coluna)} AS DATE)"
     return (
-        "SELECT codigo, rotulo FROM ("
-        "SELECT trim(codigo) AS codigo, rotulo, ROW_NUMBER() OVER ("
-        "PARTITION BY trim(codigo) "
+        f"CASE WHEN {dt} IS NULL THEN data_fim_vigencia IS NULL ELSE "
+        f"(data_inicio_vigencia IS NULL OR data_inicio_vigencia <= {dt}) "
+        f"AND (data_fim_vigencia IS NULL OR data_fim_vigencia >= {dt}) END"
+    )
+
+
+def _subconsulta_dominio(
+    arquivos: Sequence[Path],
+    v: Vinculo,
+    referencia: date | None,
+    niveis: int | None,
+) -> str:
+    """Um rótulo por código: o do maior ``nivel`` entre as linhas vigentes.
+
+    Em cada nível vale a linha de início de vigência mais recente. Com ``niveis``
+    (o maior nível da tabela) sai também uma coluna ``n<k>`` por nível.
+    """
+    extras = "".join(
+        f", max(rotulo) FILTER (WHERE nivel = {k}) AS n{k}"
+        for k in range(niveis + 1 if niveis is not None else 0)
+    )
+    return (
+        f"SELECT codigo, arg_max(rotulo, nivel) AS rotulo{extras} FROM ("
+        "SELECT trim(codigo) AS codigo, coalesce(nivel, 0) AS nivel, rotulo, "
+        "ROW_NUMBER() OVER ("
+        "PARTITION BY trim(codigo), coalesce(nivel, 0) "
         "ORDER BY data_inicio_vigencia DESC NULLS LAST, sequencia NULLS LAST"
         f") AS _n FROM {_leitura(arquivos)} "
-        f"WHERE tabela = {_lit(v.dominio_tabela)} "
-        f"AND tipo_tabela = {_lit(v.tipo_tabela)} AND {_filtro_vigencia(referencia)}"
-        ") WHERE _n = 1"
+        f"WHERE tabela = {_lit(v.dominio_tabela)} AND {_filtro_vigencia(referencia)}"
+        ") WHERE _n = 1 GROUP BY codigo"
     )
+
+
+def _rotulo_da_linha(
+    arquivos: Sequence[Path],
+    v: Vinculo,
+    codigo: str,
+    coluna_data: str,
+    nivel: int | None,
+) -> str:
+    """Rótulo por subconsulta correlacionada (vigência pela data da linha)."""
+    onde_nivel = f"AND coalesce(nivel, 0) = {nivel} " if nivel is not None else ""
+    return (
+        f"(SELECT rotulo FROM {_leitura(arquivos)} "
+        f"WHERE tabela = {_lit(v.dominio_tabela)} AND trim(codigo) = {codigo} "
+        f"{onde_nivel}AND {_vigencia_da_linha(coluna_data)} "
+        "ORDER BY coalesce(nivel, 0) DESC, data_inicio_vigencia DESC NULLS LAST, "
+        "sequencia NULLS LAST LIMIT 1)"
+    )
+
+
+ESQUEMA_DOMINIO = (
+    "tabela",
+    "tipo_tabela",
+    "codigo",
+    "rotulo",
+    "nivel",
+    "data_inicio_vigencia",
+    "data_fim_vigencia",
+)
+"""Colunas mínimas de um dataset no esquema de domínio (ADR de 25/12/2026)."""
+
+
+def esquema_do_dominio(
+    lake: Path, fonte: str, dataset: str
+) -> tuple[list[str], set[str]]:
+    """``(colunas do esquema de domínio que faltam, tabelas presentes)``.
+
+    As tabelas só são lidas quando a coluna ``tabela`` existe. Levanta
+    :class:`DominioErro` se o dataset não existe na fonte.
+    """
+    arquivos = _arquivos_ou_erro(lake, fonte, dataset)
+    con = _conexao()
+    try:
+        cols = {
+            r[0]
+            for r in con.execute(
+                f"DESCRIBE SELECT * FROM {_leitura(arquivos)}"
+            ).fetchall()
+        }
+        faltam = [c for c in ESQUEMA_DOMINIO if c not in cols]
+        tabelas: set[str] = set()
+        if "tabela" in cols:
+            tabelas = {
+                str(r[0])
+                for r in con.execute(
+                    f"SELECT DISTINCT tabela FROM {_leitura(arquivos)} "
+                    "WHERE tabela IS NOT NULL"
+                ).fetchall()
+            }
+        return faltam, tabelas
+    finally:
+        con.close()
+
+
+def _arquivos_do_dominio(lake: Path, fonte: str, v: Vinculo) -> list[Path]:
+    """Parquets do domínio de ``v``, depois de conferir esquema e tabela."""
+    alvo = f"{fonte}/{v.dominio_dataset}/{v.dominio_tabela}"
+    quem = f"{DOMINIO_COLUNAS}: a coluna {v.coluna!r} aponta para {alvo}"
+    try:
+        faltam, tabelas = esquema_do_dominio(lake, fonte, v.dominio_dataset)
+    except DominioErro:
+        raise DominioErro(
+            f"{quem}, mas o dataset {fonte}/{v.dominio_dataset} não existe no lake "
+            "(domínio de outra fonte ou dataset fora do esquema de domínio)"
+        ) from None
+    if faltam:
+        raise DominioErro(
+            f"{quem}, mas {fonte}/{v.dominio_dataset} não está no esquema de "
+            f"domínio (faltam as colunas: {', '.join(faltam)})"
+        )
+    if v.dominio_tabela not in tabelas:
+        raise DominioErro(
+            f"{quem}, mas a tabela {v.dominio_tabela!r} não existe em "
+            f"{fonte}/{v.dominio_dataset}"
+        )
+    return parquets_do_dataset(lake / fonte / v.dominio_dataset)
+
+
+def _consulta_escalar(
+    arquivos: Sequence[Path], tabela: str, expressao: str
+) -> int | None:
+    con = _conexao()
+    try:
+        consulta = (
+            f"SELECT {expressao} FROM {_leitura(arquivos)} "
+            f"WHERE tabela = {_lit(tabela)}"
+        )
+        linha = con.execute(consulta).fetchone()
+    finally:
+        con.close()
+    return int(linha[0]) if linha and linha[0] is not None else None
 
 
 def _filtro_particoes(particoes: Sequence[str], colunas: set[str]) -> str:
@@ -234,9 +352,10 @@ def _escolher_vinculos(
     agrupamentos: bool,
     dataset: str,
 ) -> list[Vinculo]:
-    """Vínculos que valem: tipo de tabela pedido, colunas pedidas e existentes."""
+    """Vínculos que valem: os principais (todos, com ``agrupamentos``), nas colunas
+    pedidas e que existem no dataset."""
     if not agrupamentos:
-        vinculos = [v for v in vinculos if v.tipo_tabela == TIPO_ROTULO]
+        vinculos = [v for v in vinculos if v.principal]
     if colunas:
         pedidas = list(dict.fromkeys(colunas))
         desconhecidas = [c for c in pedidas if c not in esquema]
@@ -247,21 +366,40 @@ def _escolher_vinculos(
         sem_dominio = {c for c in pedidas if c not in {v.coluna for v in vinculos}}
         if sem_dominio:
             raise DominioErro(
-                "sem domínio (do tipo pedido) para: "
-                f"{', '.join(sorted(sem_dominio))}; veja {DOMINIO_COLUNAS}"
-                + ("" if agrupamentos else " (agrupamentos só com --agrupamentos)")
+                f"sem domínio para: {', '.join(sorted(sem_dominio))}; "
+                f"veja {DOMINIO_COLUNAS}"
+                + ("" if agrupamentos else " (não principais só com --agrupamentos)")
             )
         vinculos = [v for v in vinculos if v.coluna in pedidas]
     vinculos = [v for v in vinculos if v.coluna in esquema]
     if not vinculos:
         raise DominioErro(
-            f"nenhuma coluna de {dataset} tem domínio do tipo pedido em "
-            f"{DOMINIO_COLUNAS}"
+            f"nenhuma coluna de {dataset} tem domínio no {DOMINIO_COLUNAS}"
         )
     return vinculos
 
 
-def preparar(
+def _expressao_codigo(v: Vinculo, arquivos: Sequence[Path], alias: str) -> str:
+    """Código da linha: a coluna inteira ou a parte ``posicao``/``tamanho``.
+
+    Com ``posicao`` e sem ``tamanho``, o tamanho é o comprimento máximo do
+    ``codigo`` da tabela de domínio (e não "até o fim do valor").
+    """
+    valor = f"CAST({alias}.{_ident(v.coluna)} AS VARCHAR)"
+    if v.posicao is None and v.tamanho is None:
+        return f"trim({valor})"
+    tamanho = v.tamanho
+    if tamanho is None:
+        tamanho = _consulta_escalar(
+            arquivos, v.dominio_tabela, "max(length(trim(codigo)))"
+        )
+    inicio = v.posicao or 1
+    if tamanho is None:
+        return f"trim(substr({valor}, {inicio}))"
+    return f"trim(substr({valor}, {inicio}, {tamanho}))"
+
+
+def preparar(  # noqa: PLR0913
     lake: Path,
     fonte: str,
     dataset: str,
@@ -271,12 +409,20 @@ def preparar(
     referencia: date | None = None,
     particoes: Sequence[str] = (),
     limite: int | None = None,
+    niveis: bool = False,
+    data_da_linha: str | None = None,
 ) -> Rotulagem:
     """Monta a consulta que devolve o dataset com os rótulos juntados.
 
     O código original permanece; o rótulo entra numa coluna nova logo depois dele
-    (``Vinculo.nome_rotulo``). Código sem rótulo fica com rótulo nulo.
+    (``Vinculo.nome_rotulo``), o do nível mais específico da tabela. Com ``niveis``
+    entram também ``<rótulo>_n<k>``, um por nível. Código sem rótulo fica com rótulo
+    nulo. A saída tem sempre o número de linhas da entrada.
     """
+    if data_da_linha is not None and referencia is not None:
+        raise DominioErro(
+            "--data-da-linha e --data-referencia não combinam: escolha uma"
+        )
     dados = _arquivos_ou_erro(lake, fonte, dataset)
     vinculos = ler_vinculos(lake, fonte, dataset)
     if not vinculos:
@@ -291,11 +437,27 @@ def preparar(
         ]
     finally:
         con.close()
+    if data_da_linha is not None and data_da_linha not in esquema:
+        raise DominioErro(
+            f"--data-da-linha: o dataset não tem a coluna {data_da_linha!r}"
+        )
     vinculos = _escolher_vinculos(vinculos, esquema, colunas, agrupamentos, dataset)
-
+    # esquema, tabela e arquivos de cada domínio, antes de montar qualquer SQL
+    arquivos_de = [_arquivos_do_dominio(lake, fonte, v) for v in vinculos]
+    maximos = [
+        (_consulta_escalar(a, v.dominio_tabela, "max(coalesce(nivel, 0))") or 0)
+        if niveis
+        else None
+        for v, a in zip(vinculos, arquivos_de, strict=True)
+    ]
+    extras = [
+        [f"{v.nome_rotulo}_n{k}" for k in range((m or 0) + 1)] if m is not None else []
+        for v, m in zip(vinculos, maximos, strict=True)
+    ]
     nomes = [v.nome_rotulo for v in vinculos]
-    duplicados = sorted({n for n in nomes if nomes.count(n) > 1})
-    colidem = sorted(set(nomes) & set(esquema))
+    todos = nomes + [n for grupo in extras for n in grupo]
+    duplicados = sorted({n for n in todos if todos.count(n) > 1})
+    colidem = sorted(set(todos) & set(esquema))
     if duplicados or colidem:
         raise DominioErro(
             "nome de coluna de rótulo repetido ou já existente no dataset: "
@@ -310,45 +472,59 @@ def preparar(
         base += f" LIMIT {int(limite)}"
 
     juncoes: list[str] = []
-    selecao: list[str] = []
-    codigos: dict[str, str] = {}
+    expressoes: dict[int, list[tuple[str, str]]] = {}  # i -> [(nome, expressão)]
     for i, v in enumerate(vinculos):
-        dominio = _arquivos_ou_erro(lake, fonte, v.dominio_dataset)
-        valor = f"CAST(d.{_ident(v.coluna)} AS VARCHAR)"
-        if v.posicao is not None or v.tamanho is not None:
-            inicio = v.posicao or 1
-            valor = (
-                f"substr({valor}, {inicio}, {v.tamanho})"
-                if v.tamanho is not None
-                else f"substr({valor}, {inicio})"
+        codigo = _expressao_codigo(v, arquivos_de[i], "d")
+        m = maximos[i]
+        if data_da_linha is None:
+            juncoes.append(
+                f"LEFT JOIN ({_subconsulta_dominio(arquivos_de[i], v, referencia, m)})"
+                f" AS r{i} ON {codigo} = r{i}.codigo"
             )
-        codigos[v.nome_rotulo] = f"trim({valor})"
-        juncoes.append(
-            f"LEFT JOIN ({_subconsulta_dominio(dominio, v, referencia)}) AS r{i} "
-            f"ON trim({valor}) = r{i}.codigo"
-        )
-    por_coluna: dict[str, list[tuple[int, Vinculo]]] = {}
+            pares = [(v.nome_rotulo, f"r{i}.rotulo")]
+            pares += [
+                (f"{v.nome_rotulo}_n{k}", f"r{i}.n{k}")
+                for k in range((m or 0) + 1)
+                if m is not None
+            ]
+        else:
+            pares = [
+                (
+                    v.nome_rotulo,
+                    _rotulo_da_linha(arquivos_de[i], v, codigo, data_da_linha, None),
+                )
+            ]
+            if m is not None:
+                pares += [
+                    (
+                        f"{v.nome_rotulo}_n{k}",
+                        _rotulo_da_linha(arquivos_de[i], v, codigo, data_da_linha, k),
+                    )
+                    for k in range(m + 1)
+                ]
+        expressoes[i] = pares
+    por_coluna: dict[str, list[int]] = {}
     for i, v in enumerate(vinculos):
-        por_coluna.setdefault(v.coluna, []).append((i, v))
+        por_coluna.setdefault(v.coluna, []).append(i)
+    selecao: list[str] = []
     saida: list[str] = []
     for nome in esquema:
         selecao.append(f"d.{_ident(nome)}")
         saida.append(nome)
-        for i, v in por_coluna.get(nome, []):
-            selecao.append(f"r{i}.rotulo AS {_ident(v.nome_rotulo)}")
-            saida.append(v.nome_rotulo)
-    corpo = f"FROM ({base}) AS d " + " ".join(juncoes)
-    sql = f"SELECT {', '.join(selecao)} {corpo}"
+        for i in por_coluna.get(nome, []):
+            for rotulo, expressao in expressoes[i]:
+                selecao.append(f"{expressao} AS {_ident(rotulo)}")
+                saida.append(rotulo)
+    sql = f"SELECT {', '.join(selecao)} FROM ({base}) AS d " + " ".join(juncoes)
     contagens = []
     for i, v in enumerate(vinculos):
-        codigo = codigos[v.nome_rotulo]
+        codigo = _expressao_codigo(v, arquivos_de[i], "t")
         contagens.append(
             f"count(*) FILTER (WHERE nullif({codigo}, '') IS NOT NULL "
-            f"AND r{i}.rotulo IS NULL) AS {_ident(v.nome_rotulo)}, "
-            f"count(*) FILTER (WHERE nullif({codigo}, '') IS NOT NULL) "
-            f"AS {_ident('_n_' + v.nome_rotulo)}"
+            f"AND t.{_ident(v.nome_rotulo)} IS NULL), "
+            f"count(*) FILTER (WHERE nullif({codigo}, '') IS NOT NULL)"
         )
-    sem_rotulo_sql = f"SELECT {', '.join(contagens)} {corpo}"
+    sem_rotulo_sql = f"SELECT {', '.join(contagens)} FROM ({sql}) AS t"
     return Rotulagem(
         sql=sql,
         vinculos=vinculos,
@@ -465,30 +641,6 @@ def contratos_do_conversor(conversor: Any) -> list[tuple[str, Path]]:
         return []
 
 
-def tabelas_do_dominio(lake: Path, fonte: str, dataset: str) -> set[str] | None:
-    """Valores de ``tabela`` do dataset de domínio; ``None`` se não é um domínio."""
-    arquivos = _arquivos_ou_erro(lake, fonte, dataset)
-    con = _conexao()
-    try:
-        cols = {
-            r[0]
-            for r in con.execute(
-                f"DESCRIBE SELECT * FROM {_leitura(arquivos)}"
-            ).fetchall()
-        }
-        if "tabela" not in cols:
-            return None
-        return {
-            str(r[0])
-            for r in con.execute(
-                f"SELECT DISTINCT tabela FROM {_leitura(arquivos)} "
-                "WHERE tabela IS NOT NULL"
-            ).fetchall()
-        }
-    finally:
-        con.close()
-
-
 @dataclass(frozen=True)
 class AchadoDominio:
     """Um domínio declarado que não existe no lake."""
@@ -517,8 +669,9 @@ class AchadoDominio:
 def conferir_referencias(
     lake: Path, fonte: str, refs: Iterable[Referencia]
 ) -> list[AchadoDominio]:
-    """Acusa a referência cujo dataset ou tabela de domínio não existe em ``fonte``."""
-    cache: dict[str, set[str] | None | str] = {}
+    """Acusa a referência cujo dataset ou tabela de domínio não existe em ``fonte``,
+    ou cujo dataset não está no esquema de domínio (:data:`ESQUEMA_DOMINIO`)."""
+    cache: dict[str, tuple[list[str], set[str]] | None] = {}
     achados: list[AchadoDominio] = []
 
     def achado(r: Referencia, motivo: str) -> None:
@@ -534,14 +687,18 @@ def conferir_referencias(
         dataset, tabela = m["dataset"], m["tabela"]
         if dataset not in cache:
             try:
-                cache[dataset] = tabelas_do_dominio(lake, fonte, dataset)
+                cache[dataset] = esquema_do_dominio(lake, fonte, dataset)
             except DominioErro:
-                cache[dataset] = "ausente"
-        tabelas = cache[dataset]
-        if tabelas == "ausente":
+                cache[dataset] = None
+        achou = cache[dataset]
+        if achou is None:
             achado(r, f"o dataset {fonte}/{dataset} não existe no lake")
-        elif tabelas is None:
-            achado(r, f"{fonte}/{dataset} não tem a coluna 'tabela' (não é um domínio)")
-        elif tabela not in tabelas:  # pyright: ignore[reportOperatorIssue]
+        elif achou[0]:
+            achado(
+                r,
+                f"{fonte}/{dataset} não está no esquema de domínio "
+                f"(faltam as colunas: {', '.join(achou[0])})",
+            )
+        elif tabela not in achou[1]:
             achado(r, f"a tabela {tabela!r} não existe em {fonte}/{dataset}")
     return achados

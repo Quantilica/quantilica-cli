@@ -1314,10 +1314,27 @@ def rotular(
         bool,
         typer.Option(
             "--agrupamentos",
-            help="Junta também os domínios de agrupamento (faixa, capítulo, região); "
-            "padrão: só os de rótulo",
+            help="Junta também os domínios não principais (`dominios_agrupamento` "
+            "do contrato: faixa, capítulo, região); padrão: só o principal",
         ),
     ] = False,
+    niveis: Annotated[
+        bool,
+        typer.Option(
+            "--niveis",
+            help="Tabela hierárquica: além do rótulo do nível mais específico, "
+            "uma coluna <coluna>_rotulo_n<k> por nível (n0 = o mais amplo)",
+        ),
+    ] = False,
+    data_da_linha: Annotated[
+        str | None,
+        typer.Option(
+            "--data-da-linha",
+            metavar="COLUNA",
+            help="Vigência pela data desta coluna de cada linha, no lugar de uma "
+            "data de referência única (data nula: o vigente)",
+        ),
+    ] = None,
     data_referencia: Annotated[
         str | None,
         typer.Option(
@@ -1375,9 +1392,12 @@ def rotular(
     Lê o dataset `dominio-colunas` da fonte para saber qual tabela de domínio vale
     para cada coluna codificada, e junta o rótulo numa coluna nova ao lado do
     código, que permanece: `sexo` ganha `sexo_rotulo` (domínio principal; um
-    domínio de agrupamento, ou um segundo, vira `<coluna>_<tabela>`). Código sem
-    rótulo fica com rótulo nulo, e o comando informa quantos por coluna.
-    `posicao`/`tamanho` do vínculo valem quando só parte do valor é o código.
+    não principal, com --agrupamentos, vira `<coluna>_<tabela>`). Tabela
+    hierárquica (uma linha por nível): o rótulo é o do nível mais específico e a
+    saída nunca tem mais linhas que a entrada; --niveis acrescenta um por nível.
+    Código sem rótulo fica com rótulo nulo, e o comando informa quantos por
+    coluna. `posicao`/`tamanho` do vínculo valem quando só parte do valor é o
+    código (sem `tamanho`, vale o comprimento máximo do código da tabela).
     O lake só é lido. Exige o extra `lake`.
 
     Exemplo: quantilica lake rotular datasus sim-do -p ano=2022 -c sexo -o do.csv
@@ -1414,6 +1434,8 @@ def rotular(
             dataset,
             colunas=_split_valores(coluna) or None,
             agrupamentos=agrupamentos,
+            niveis=niveis,
+            data_da_linha=data_da_linha,
             referencia=referencia,
             particoes=particoes,
             limite=limite,

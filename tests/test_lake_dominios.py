@@ -33,7 +33,7 @@ DOMINIO_COLS = [
 
 
 def _dominio(linhas: list[tuple]) -> pl.DataFrame:
-    """(tabela, tipo, codigo, rotulo, inicio, fim)."""
+    """(tabela, tipo, codigo, rotulo, inicio, fim[, nivel])."""
     return pl.DataFrame(
         {
             "tabela": [x[0] for x in linhas],
@@ -41,7 +41,7 @@ def _dominio(linhas: list[tuple]) -> pl.DataFrame:
             "codigo": [x[2] for x in linhas],
             "rotulo": [x[3] for x in linhas],
             "sequencia": list(range(len(linhas))),
-            "nivel": [0] * len(linhas),
+            "nivel": [x[6] if len(x) > 6 else 0 for x in linhas],
             "ignorado": [False] * len(linhas),
             "data_inicio_vigencia": [x[4] for x in linhas],
             "data_fim_vigencia": [x[5] for x in linhas],
@@ -71,12 +71,25 @@ def lake(tmp_path: Path) -> Path:
                 # os dígitos 2-3 são o código do município (posição 2, tamanho 2)
                 "local": ["X10Z", "X20Z", "X10Z", "X99Z", "X10Z", "X20Z"],
                 "idade": [10, 20, 30, 40, 50, 60],
+                "causa": ["A00", "B00", "A00", "A00", "Z99", "A00"],
+                "cod": ["A000", "B000", "A000", "C000", "A000", "B000"],
+                "dt": ["2005-06-01", "2020-01-01", None, "2020-01-01"]
+                + ["2005-06-01"] * 2,
             }
         ),
         base / "sim-do" / "ano=2022" / "a.parquet",
     )
     _gravar(
-        pl.DataFrame({"sexo": ["2"], "local": ["X10Z"], "idade": [70]}),
+        pl.DataFrame(
+            {
+                "sexo": ["2"],
+                "local": ["X10Z"],
+                "idade": [70],
+                "causa": ["B00"],
+                "cod": ["A000"],
+                "dt": ["2020-01-01"],
+            }
+        ),
         base / "sim-do" / "ano=2023" / "a.parquet",
     )
     _gravar(
@@ -90,6 +103,23 @@ def lake(tmp_path: Path) -> Path:
                 ("municipio", "rotulo", "20", "Beta", None, None),
                 ("regiao", "agrupamento", "10", "Norte", None, None),
                 ("regiao", "agrupamento", "20", "Sul", None, None),
+                # hierárquica: uma linha por nível (0 = mais amplo), tipo agrupamento
+                ("cid", "agrupamento", "A00", "Cap I", None, None, 0),
+                ("cid", "agrupamento", "A00", "Cólera", None, None, 1),
+                ("cid", "agrupamento", "B00", "Cap II", None, None, 0),
+                ("cid", "agrupamento", "B00", "Herpes", None, None, 1),
+                (
+                    "cid",
+                    "agrupamento",
+                    "B00",
+                    "Herpes (antigo)",
+                    None,
+                    date(2000, 1, 1),
+                    1,
+                ),
+                # códigos de 3 posições; o valor da coluna tem 4
+                ("grupo", "rotulo", "A00", "Grupo A", None, None),
+                ("grupo", "rotulo", "B00", "Grupo B", None, None),
             ]
         ),
         base / "dominio-x" / "dominio-x.parquet",
@@ -97,15 +127,30 @@ def lake(tmp_path: Path) -> Path:
     _gravar(
         pl.DataFrame(
             {
-                "dataset": ["sim-do"] * 4,
-                "coluna": ["sexo", "local", "local", "idade"],
-                "nome_na_fonte": ["SEXO", "LOCAL", "LOCAL", "IDADE"],
-                "dominio_dataset": ["dominio-x"] * 4,
-                "dominio_tabela": ["sexo", "municipio", "regiao", "sexo"],
-                "tipo_tabela": ["rotulo", "rotulo", "agrupamento", "rotulo"],
-                "posicao": [None, 2, 2, None],
-                "tamanho": [None, 2, 2, None],
-                "principal": [True, True, False, True],
+                "dataset": ["sim-do"] * 6,
+                "coluna": ["sexo", "local", "local", "idade", "causa", "cod"],
+                "nome_na_fonte": ["SEXO", "LOCAL", "LOCAL", "IDADE", "CAUSA", "COD"],
+                "dominio_dataset": ["dominio-x"] * 6,
+                "dominio_tabela": [
+                    "sexo",
+                    "municipio",
+                    "regiao",
+                    "sexo",
+                    "cid",
+                    "grupo",
+                ],
+                # tipo REAL da tabela de destino: a do CID é agrupamento e principal
+                "tipo_tabela": [
+                    "rotulo",
+                    "rotulo",
+                    "agrupamento",
+                    "rotulo",
+                    "agrupamento",
+                    "rotulo",
+                ],
+                "posicao": [None, 2, 2, None, None, 1],
+                "tamanho": [None, 2, 2, None, None, None],
+                "principal": [True, True, False, True, True, True],
             },
             schema_overrides={"posicao": pl.Int32, "tamanho": pl.Int32},
         ),
@@ -428,3 +473,167 @@ def test_contratos_sem_dominios_e_erro_de_uso(lake: Path, tmp_path: Path) -> Non
         ],
     )
     assert result.exit_code == 2
+
+
+# --- domínio principal do tipo agrupamento, níveis, esquema, tamanho, data da linha --
+
+
+def test_principal_do_tipo_agrupamento_e_rotulado(lake: Path, tmp_path: Path) -> None:
+    saida = tmp_path / "out.parquet"
+    result = _rotular(lake, "-p", "ano=2022", "-c", "causa", "-o", str(saida))
+    assert result.exit_code == 0, result.output
+    df = _ler(saida)
+    # nível mais específico; "Z99" não existe na tabela
+    assert df["causa_rotulo"].to_list() == [
+        "Cólera",
+        "Herpes",
+        "Cólera",
+        "Cólera",
+        None,
+        "Cólera",
+    ]
+    assert "causa_rotulo: 1 de 6" in result.output
+
+
+def test_tabela_hierarquica_nao_duplica_linhas(lake: Path, tmp_path: Path) -> None:
+    saida = tmp_path / "out.parquet"
+    result = _rotular(lake, "--tudo", "--niveis", "-c", "causa", "-o", str(saida))
+    assert result.exit_code == 0, result.output
+    df = _ler(saida)
+    assert df.height == 7  # igual à entrada (6 + 1), apesar dos 2 níveis
+    assert df["causa_rotulo_n0"].to_list()[:3] == ["Cap I", "Cap II", "Cap I"]
+    assert df["causa_rotulo_n1"].to_list()[:3] == ["Cólera", "Herpes", "Cólera"]
+    colunas = df.columns
+    assert colunas[colunas.index("causa_rotulo") + 1] == "causa_rotulo_n0"
+    sem = _rotular(lake, "--tudo", "-c", "causa", "-o", str(tmp_path / "s.parquet"))
+    assert _ler(tmp_path / "s.parquet").height == 7
+    assert "causa_rotulo_n0" not in _ler(tmp_path / "s.parquet").columns, sem.output
+
+
+def test_posicao_sem_tamanho_usa_o_maior_codigo(lake: Path, tmp_path: Path) -> None:
+    saida = tmp_path / "out.parquet"
+    result = _rotular(lake, "-p", "ano=2022", "-c", "cod", "-o", str(saida))
+    assert result.exit_code == 0, result.output
+    # "A000" -> "A00" (3 = comprimento máximo do código de `grupo`), não "A000"
+    assert _ler(saida)["cod_rotulo"].to_list() == [
+        "Grupo A",
+        "Grupo B",
+        "Grupo A",
+        None,
+        "Grupo A",
+        "Grupo B",
+    ]
+
+
+def test_data_da_linha_escolhe_a_vigencia_de_cada_linha(
+    lake: Path, tmp_path: Path
+) -> None:
+    saida = tmp_path / "out.parquet"
+    result = _rotular(
+        lake, "-p", "ano=2022", "-c", "sexo", "--data-da-linha", "dt", "-o", str(saida)
+    )
+    assert result.exit_code == 0, result.output
+    df = _ler(saida)
+    # linha 0: 2005 -> antigo; linha 5 (sexo 1, 2005) -> antigo; data nula -> vigente
+    assert df["sexo_rotulo"][0] == "Masculino (antigo)"
+    assert df["sexo_rotulo"][5] == "Masculino (antigo)"
+    assert df["sexo_rotulo"][1] == "Feminino"
+    saida2 = tmp_path / "n.parquet"
+    result = _rotular(
+        lake,
+        "-p",
+        "ano=2022",
+        "-c",
+        "causa",
+        "--niveis",
+        "--data-da-linha",
+        "dt",
+        "-o",
+        str(saida2),
+    )
+    assert result.exit_code == 0, result.output
+    assert _ler(saida2).height == 6
+    assert _rotular(lake, "--data-da-linha", "x", "-c", "sexo").exit_code == 1
+    conflito = _rotular(
+        lake, "--data-da-linha", "dt", "--data-referencia", "2005-01-01", "-c", "sexo"
+    )
+    assert conflito.exit_code == 1
+
+
+def _com_vinculo_extra(lake: Path, *, dataset: str, tabela: str) -> None:
+    """Dataset `sim-x` (dados) com a coluna `estranha` ligada a `dataset/tabela`."""
+    base = lake / "fonte"
+    arquivo = base / "dominio-colunas" / "dominio-colunas.parquet"
+    novo = pl.DataFrame(
+        {
+            "dataset": ["sim-x"],
+            "coluna": ["estranha"],
+            "nome_na_fonte": ["ESTRANHA"],
+            "dominio_dataset": [dataset],
+            "dominio_tabela": [tabela],
+            "tipo_tabela": [None],
+            "posicao": [None],
+            "tamanho": [None],
+            "principal": [True],
+        },
+        schema_overrides={
+            "tipo_tabela": pl.String,
+            "posicao": pl.Int32,
+            "tamanho": pl.Int32,
+        },
+    )
+    pl.concat([pl.read_parquet(arquivo), novo]).write_parquet(arquivo)
+    _gravar(pl.DataFrame({"estranha": ["1"]}), base / "sim-x" / "a.parquet")
+
+
+def _rotular_x(lake: Path):
+    return runner.invoke(
+        app, ["lake", "rotular", "fonte", "sim-x", "--lake", str(lake)]
+    )
+
+
+def test_alvo_fora_do_esquema_de_dominio_e_erro_de_uso(lake: Path) -> None:
+    # `sim-do` é um dataset de dados: tem a coluna `sexo`, mas não o esquema
+    _com_vinculo_extra(lake, dataset="sim-do", tabela="sexo")
+    result = _rotular_x(lake)
+    assert result.exit_code == 1
+    assert "BinderException" not in result.output
+    saida = " ".join(result.output.split())
+    assert "estranha" in saida and "sim-do" in saida
+    assert "rotulo" in saida and "faltam" in saida
+
+
+def test_alvo_inexistente_ou_de_outra_fonte(lake: Path) -> None:
+    _com_vinculo_extra(lake, dataset="dominio-outra-fonte", tabela="sexo")
+    result = _rotular_x(lake)
+    assert result.exit_code == 1
+    saida = " ".join(result.output.split())
+    assert "dominio-outra-fonte" in saida and "não existe" in saida
+
+
+def test_tabela_ausente_no_dominio_e_erro(lake: Path) -> None:
+    _com_vinculo_extra(lake, dataset="dominio-x", tabela="nao_ha")
+    result = _rotular_x(lake)
+    assert result.exit_code == 1
+    assert "nao_ha" in result.output
+
+
+def test_auditoria_acusa_dataset_fora_do_esquema_de_dominio(
+    lake: Path, tmp_path: Path
+) -> None:
+    pytest.importorskip("quantilica.analytics.lake_audit")
+    # `sim-do` tem a coluna `sexo`, mas não é um dataset de domínio
+    texto = (
+        CONTRATO_BOM
+        + """
+[[coluna]]
+nome = "causa"
+tipo = "string"
+dominio = "sim-do/sexo"
+"""
+    )
+    result = _audit(lake, _contrato(tmp_path, texto), "--json")
+    achados = _achados_dominio(result.output)
+    assert len(achados) == 1
+    assert "esquema de domínio" in achados[0]["message"]
+    assert "tipo_tabela" in achados[0]["message"] or "rotulo" in achados[0]["message"]
