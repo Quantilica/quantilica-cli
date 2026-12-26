@@ -5,6 +5,13 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Adicionado
+
+- **`quantilica lake rotular SOURCE DATASET`**: devolve o dataset com os rótulos dos domínios juntados, lendo o dataset `dominio-colunas` da fonte para saber qual tabela de domínio vale para cada coluna codificada. O código fica e o rótulo entra em coluna nova logo depois (`sexo` -> `sexo_rotulo`; agrupamento ou segundo domínio: `<coluna>_<tabela>`). Opções: `--lake`, `-c/--coluna`, `--agrupamentos`, `--data-referencia` (vigência; padrão: a linha sem `data_fim_vigencia`), `-p/--particao CHAVE=VALOR`, `-n/--limite`, `-o/--saida` (Parquet ou CSV) e `--tudo` (com `--saida`, sem partição nem limite, o comando recusa materializar o dataset inteiro sem ele). Respeita `posicao`/`tamanho` do vínculo; código sem rótulo fica nulo e a contagem por coluna sai em stderr. Usa DuckDB (extra `lake`). Pede um lake com `dominio-colunas` e `dominio-<x>` nos esquemas do ADR de 25/12/2026.
+- **`quantilica lake audit --dominios [--contratos ARQ|PASTA|REPO]`**: confere se cada `dominio` e item de `dominios_agrupamento` dos contratos de colunas aponta para dataset e tabela que existem no lake; o achado `dominio_inexistente` reprova a saída. Contratos: os do pacote do conversor de cada fonte e os de `--contratos`. Desligado por padrão; lê o TOML direto, sem depender das chaves novas do `quantilica-analytics`.
+
 ## [0.37.1] - 2026-12-23
 
 ### Alterado

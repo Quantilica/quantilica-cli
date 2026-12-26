@@ -173,6 +173,13 @@ quantilica lake propor-contrato tesouro-direto --lake /dados/lake --out contrato
   acima de `--cast-nulls-max-frac`, padrão 0,001). Vem desligado. As categorias novas
   entram no resumo como as demais; `schema_version_ausente` (Parquet gravado antes do
   rodapé de versão) é só informativa e não reprova a saída.
+- `audit --dominios` confere os domínios declarados nos contratos de colunas: cada
+  `dominio` (e item de `dominios_agrupamento`) `<dataset>/<tabela>` tem de existir no
+  lake, o dataset de domínio e a tabela dentro dele. O achado `dominio_inexistente`
+  **reprova** a saída (um vínculo quebrado faria a rotulagem devolver tudo nulo). Os
+  contratos vêm do pacote do conversor de cada fonte (`contratos/*.columns.toml`) e de
+  `--contratos ARQ|PASTA|REPO` (repetível). Vem desligado; só lê o TOML, não precisa de
+  um `quantilica-analytics` com as chaves de domínio.
 - `--ledger ARQ` (opcional, só em `audit`) confere a proveniência também contra uma
   exportação do ledger; sem ele, a conferência usa o `sha256` dos manifestos ou do
   próprio arquivo.
@@ -207,3 +214,39 @@ quantilica lake propor-contrato cvm --dataset fi-inf-diario --lake /dados/lake -
   dúvidas em `# REVISAR`; `descricao` vem vazia. Sigilo (`x`, `*`) pode ser legenda e não
   nulo. O rascunho já passa em `DataContract.from_toml(...).check_definition()`, mas só
   deve ser usado depois da revisão. Exige o extra `lake`.
+
+### Rótulos dos domínios
+
+`quantilica lake rotular SOURCE DATASET` devolve o dataset com os rótulos dos códigos
+juntados. Lê o dataset `dominio-colunas` da fonte para saber qual tabela de domínio
+(`dominio-<x>`) vale para cada coluna codificada; o lake só é lido.
+
+```bash
+# 20 linhas na tela, com todas as colunas que têm domínio rotuladas
+quantilica lake rotular datasus sim-do --lake /dados/lake
+# um ano, duas colunas, em CSV
+quantilica lake rotular datasus sim-do -p ano=2022 -c sexo,racacor -o do-2022.csv
+# domínio como era em 2005 (vigência), mais as faixas de agrupamento
+quantilica lake rotular datasus sim-do -p ano=2005 --data-referencia 2005-06-01 --agrupamentos -o do.parquet
+```
+
+- O código original permanece; o rótulo entra numa coluna nova **logo depois dele**:
+  `sexo` ganha `sexo_rotulo`. Um domínio de agrupamento (ou um segundo domínio da mesma
+  coluna) vira `<coluna>_<tabela>`. Nome já existente no dataset é erro.
+- Opções: `--lake DIR` (padrão: `QUANTILICA_LAKE_DIR`), `-c/--coluna` (repetível ou com
+  vírgulas; padrão: todas as que o `dominio-colunas` liga a um domínio),
+  `--agrupamentos` (por padrão só `tipo_tabela = rotulo`), `--data-referencia AAAA-MM-DD`,
+  `-p/--particao CHAVE=VALOR` (repetível; `ano=2021,2022` vale como "um destes"),
+  `-n/--limite N`, `-o/--saida ARQ` (`.parquet` ou `.csv` pela extensão, ou `--formato`;
+  nunca dentro do lake) e `--tudo`.
+- Sem `--saida`, mostra 20 linhas na tela (`-n` muda). Com `--saida`, sem `--particao` nem
+  `--limite`, o comando recusa (materializaria o dataset inteiro): confirme com `--tudo`.
+- Vigência: por padrão vale a linha do domínio sem `data_fim_vigencia`. Com
+  `--data-referencia`, a linha cuja vigência contém a data (início nulo = desde sempre,
+  fim nulo = aberta); havendo mais de uma, a de início mais recente.
+- `posicao`/`tamanho` do vínculo (1-based) valem quando só parte do valor é o código. O
+  valor e o `codigo` do domínio são comparados como texto, sem espaços nas pontas: uma
+  coluna inteira que perdeu o zero à esquerda não casa com o código `01`.
+- Código sem rótulo fica com rótulo nulo; o comando informa, por coluna de rótulo, quantos
+  códigos (não vazios) ficaram sem rótulo (stderr). Código nulo ou vazio não é contado.
+  Exige o extra `lake`.
