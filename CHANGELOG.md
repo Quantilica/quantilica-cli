@@ -5,6 +5,12 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Alterado
+
+- **`quantilica install` e `quantilica uninstall` recusam rodar dentro de uma geração do runner**: quando existe `geracao.json` ao lado do `sys.prefix`, os dois saem com 1 e mandam usar `quantilica runner update`. Fora de uma geração nada muda.
+
 ## [0.37.1] - 2026-12-23
 
 ### Alterado
