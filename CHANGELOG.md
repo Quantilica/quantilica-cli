@@ -5,7 +5,7 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
-## [Não lançado]
+## [0.38.0] - 2026-12-28
 
 ### Adicionado
 
@@ -15,6 +15,7 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 - **`default_client` vem de `quantilica.core.client`** (aceita `min_timeout`) e `quantilica.cli.sdk` o reexporta: o caminho de import antigo segue valendo e a configuração do cliente (cabeçalhos, tentativas, prazo, verificação TLS e as variáveis `QUANTILICA_*`) não mudou. Com um `quantilica-core` que ainda não tem `quantilica.core.client`, o cli usa uma cópia de reserva interna.
 - **`quantilica install` e `quantilica uninstall` recusam rodar dentro de uma geração do runner**: quando existe `geracao.json` ao lado do `sys.prefix`, os dois saem com 1 e mandam usar `quantilica runner update`. Fora de uma geração nada muda.
+- **Configuração de desenvolvimento do repositório**: o `uv` resolve pelo índice Quantilica antes do PyPI (um homônimo de `quantilica-analytics` no PyPI nunca é escolhido) e o `ruff` passa a limitar a complexidade das funções (o que já passava do limite fica listado e só pode diminuir). Não muda o pacote instalado.
 
 ### Descontinuado
 
@@ -23,6 +24,7 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 ### Removido
 
 - **Desvios para versões do `quantilica-core` e do `quantilica-analytics` anteriores ao piso declarado.** O cli exige `quantilica-core>=0.38.0` (e o extra `lake`, `quantilica-analytics>=0.24.0`); essas versões já trazem `quantilica.core.lake`, a tabela e a legenda de variáveis de `quantilica.core.docs`, `HttpClient.share_host_state` e os parâmetros `max_resumes`, `jitter` e `http2` do `HttpClient`, e o `lake build`/`lake audit` do analytics aceita `if_converter_older`, `checks_de_colunas` e `cast_nulls_max_frac`. Saem os `hasattr`/`getattr` e os `except ImportError` que protegiam o cli de um core ou analytics mais antigo, junto com o aviso "quantilica-core sem share_host_state" e as mensagens "pede uma versão mais nova". Nada muda para quem está no piso ou acima.
+- **Três auxiliares privados sem chamador** (`_current_data_files`, `_ano_so_digitos`, `_two_digits`). Não eram API.
 
 ## [0.37.1] - 2026-12-23
 
