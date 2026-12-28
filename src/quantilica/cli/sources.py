@@ -12,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import warnings
 from importlib.metadata import PackageNotFoundError, distribution, entry_points
 from pathlib import Path
 from typing import Annotated, Any
@@ -52,8 +53,25 @@ _RESERVA_OFFLINE: dict[str, str] = {
     "tesouro_direto": "tesouro-direto-fetcher",
     "transparencia_sp": "transparencia-sp-fetcher",
 }
-#: Nome antigo da reserva, mantido como alias.
-SOURCES_REGISTRY = _RESERVA_OFFLINE
+
+
+def __getattr__(name: str) -> Any:
+    """``SOURCES_REGISTRY``: nome antigo da reserva, obsoleto.
+
+    .. deprecated::
+        Sem substituto público: a reserva offline é interna e não recebe
+        entradas novas. O alias será removido numa versão futura.
+    """
+    if name == "SOURCES_REGISTRY":
+        warnings.warn(
+            "quantilica.cli.sources.SOURCES_REGISTRY está obsoleto e será "
+            "removido numa versão futura; não há substituto público",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return _RESERVA_OFFLINE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 FETCHER_SUFFIX = "-fetcher"
 

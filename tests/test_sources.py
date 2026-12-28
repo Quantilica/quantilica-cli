@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from quantilica.cli.sources import (
-    SOURCES_REGISTRY,
+    _RESERVA_OFFLINE,
     fetch_remote_sources,
     load_state,
     save_state,
@@ -40,7 +40,7 @@ def test_fetch_remote_sources_fallback():
     with patch("urllib.request.urlopen", side_effect=Exception("Network error")):
         remote = fetch_remote_sources()
         # Sem o índice: a tabela manual mais o que estiver instalado.
-        assert SOURCES_REGISTRY.items() <= remote.items()
+        assert _RESERVA_OFFLINE.items() <= remote.items()
 
 
 def test_list_remote_avisa_quando_o_indice_nao_responde():

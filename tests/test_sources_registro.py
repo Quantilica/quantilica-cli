@@ -68,8 +68,11 @@ def test_tabela_manual_so_tem_o_que_a_regra_nao_cobre():
         assert dist != f"{nome}-fetcher", f"{nome!r} segue a regra; tire da tabela"
 
 
-def test_reserva_offline_mantem_o_nome_antigo_como_alias():
-    assert sources.SOURCES_REGISTRY is sources._RESERVA_OFFLINE
+def test_nome_antigo_da_reserva_esta_obsoleto():
+    with pytest.warns(DeprecationWarning, match="SOURCES_REGISTRY"):
+        assert sources.SOURCES_REGISTRY is sources._RESERVA_OFFLINE
+    with pytest.raises(AttributeError):
+        sources.NAO_EXISTE  # noqa: B018
 
 
 def test_fetchers_instalados_seguem_a_regra():
