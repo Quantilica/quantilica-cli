@@ -21,10 +21,9 @@ from quantilica.cli.discovery import (
     DiscoveryFailure,
     DiscoveryReport,
     DiscoverySpec,
-    install_discovery,
 )
 from quantilica.cli.sdk import EXIT_SYNC_PARTIAL, CheckPlanItem, FetcherApp
-from tests.test_sdk import _grouped, make_app, sample_list_datasets
+from tests.test_sdk import ALIASES, GROUPS, _grouped, make_app, sample_list_datasets
 
 runner = CliRunner()
 
@@ -94,7 +93,7 @@ IMP = [
 def test_sync_direto_conta_o_erro_do_grupo_e_sai_parcial(tmp_path: Path) -> None:
     app = make_app()
     calls = _stub_host(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
     code, summary = _sync(app, tmp_path)
     assert code == EXIT_SYNC_PARTIAL
     assert calls == [2]
@@ -113,7 +112,7 @@ def test_sync_sem_nada_baixado_por_causa_so_da_descoberta_sai_um(
         return 0, 0, []
 
     app.download_datasets = nada  # type: ignore[method-assign]
-    install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
     code, _ = _sync(app, tmp_path, "imp")
     assert code == 1
 
@@ -121,7 +120,7 @@ def test_sync_sem_nada_baixado_por_causa_so_da_descoberta_sai_um(
 def test_sem_falhas_o_sync_sai_zero_e_nao_ganha_erros(tmp_path: Path) -> None:
     app = make_app()
     _stub_host(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({})))
     code, summary = _sync(app, tmp_path)
     assert code == 0
     assert summary["errors"] == []
@@ -130,7 +129,7 @@ def test_sem_falhas_o_sync_sai_zero_e_nao_ganha_erros(tmp_path: Path) -> None:
 def test_check_tolera_a_falha_grava_o_plano_e_sai_zero(tmp_path: Path) -> None:
     app = make_app()
     _stub_host(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
     result, plan = _check(app, tmp_path)
     assert result.exit_code == 0, result.output
     por_acao = {i["id"]: (i["action"], i["reason"]) for i in plan["items"]}
@@ -156,7 +155,7 @@ def test_do_check_ao_sync_from_plan_a_falha_sai_parcial(tmp_path: Path) -> None:
     """Contrato de ponta a ponta: o ``check`` sai 0 e o ``sync --from-plan`` sai 3."""
     app = make_app()
     _stub_host(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
     result, _ = _check(app, tmp_path)
     assert result.exit_code == 0
     code, summary = _sync(app, tmp_path, "--from-plan", str(tmp_path / "plano.json"))
@@ -170,31 +169,34 @@ def test_grupo_que_so_tem_falha_ainda_grava_o_plano_no_check(tmp_path: Path) -> 
         list_datasets=lambda g: [] if g == "imp" else sample_list_datasets(g)
     )
     _stub_host(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
     result, plan = _check(app, tmp_path)
     assert result.exit_code == 0, result.output
     assert [i["reason"] for i in plan["items"]] == ["not-present", "listing-error"]
 
 
-def test_a_tolerancia_do_check_nao_vaza_para_o_sync_nem_para_o_list(
-    tmp_path: Path,
+def test_o_list_nao_consulta_o_gancho_nem_loga(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    logged: list[str] = []
+    monkeypatch.setattr(
+        discovery.logger, "error", lambda msg, *args: logged.append(msg % args)
+    )
     app = make_app()
     _stub_host(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": IMP})))
-    assert app.listing_tolerant is False
-    _check(app, tmp_path)
-    assert app.listing_tolerant is False
-    listed = [e["id"] for e in app.list_datasets("imp")]
-    assert listed == ["imp-monthly"]
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    result = runner.invoke(_grouped(app.app), ["fd", "list"])
+    assert result.exit_code == 0, result.output
+    assert logged == []
+    assert app.discovery is not None
+    assert app.discovery.pending == {}
 
 
 def test_a_falha_fica_pendente_por_grupo_ate_ser_reportada() -> None:
     app = make_app()
     _stub_host(app)
-    report = install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": IMP})))
-    app.list_datasets("imp")
-    app.list_datasets("exp")
+    report = app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    app._list_catalog(["imp", "exp"])
     assert list(report.pending) == ["imp"]
     assert report.take() == {"imp": IMP}
     assert report.pending == {}
@@ -204,11 +206,11 @@ def test_listagem_que_volta_a_dar_certo_limpa_a_falha_pendente() -> None:
     estado = {"imp": list(IMP)}
     app = make_app()
     _stub_host(app)
-    report = install_discovery(app, DiscoverySpec(failures=lambda g: estado.get(g, [])))
-    app.list_datasets("imp")
+    report = app.discovery_report(DiscoverySpec(failures=lambda g: estado.get(g, [])))
+    app._list_catalog(["imp"])
     assert list(report.pending) == ["imp"]
     estado["imp"] = []
-    app.list_datasets("imp")
+    app._list_catalog(["imp"])
     assert report.pending == {}
 
 
@@ -219,7 +221,7 @@ def test_max_causes_corta_a_mensagem_do_grupo(tmp_path: Path) -> None:
     ]
     app = make_app()
     _stub_host(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": falhas})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": falhas})))
     _, summary = _sync(app, tmp_path)
     (erro,) = summary["errors"]
     assert erro["message"] == (
@@ -244,14 +246,13 @@ def test_groups_expande_o_grupo_pedido_em_canonicos(tmp_path: Path) -> None:
 
     app = make_app()
     _stub_host(app)
-    install_discovery(
-        app,
+    app.discovery_report(
         DiscoverySpec(
             failures=failures,
             groups=lambda g: app.aliases.get(g, [g]),
         ),
     )
-    app.list_datasets("trade")
+    app._list_catalog(["trade"])
     assert pedidos == ["exp", "imp"]
 
 
@@ -268,14 +269,13 @@ def test_tolerate_envolve_so_a_listagem_do_check(tmp_path: Path) -> None:
 
     app = make_app(list_datasets=lambda g: (eventos.append(f"lista {g}"), [])[1])
     _stub_host(app)
-    install_discovery(
-        app,
+    app.discovery_report(
         DiscoverySpec(
             failures=_failures_of({}),
             tolerate=tolerate,
         ),
     )
-    app.list_datasets("exp")
+    app._list_catalog(["exp"])
     assert eventos == ["lista exp"]
     eventos.clear()
     _check(app, tmp_path)
@@ -297,8 +297,7 @@ def test_erro_por_falha_com_id_e_mensagem_do_fetcher(tmp_path: Path) -> None:
     ]
     app = make_app()
     _stub_host(app)
-    install_discovery(
-        app,
+    app.discovery_report(
         DiscoverySpec(
             failures=_failures_of({"imp": falhas}),
             error_for=lambda f: (f"descoberta:{f.group}:{f.item}", f.error),
@@ -333,8 +332,7 @@ def test_listing_devolve_entradas_e_falhas_juntas_e_o_rotulo_vai_ao_plano(
         list_datasets=lambda g: pytest.fail("o listing substitui o list_datasets")
     )
     _stub_host(app)
-    install_discovery(
-        app,
+    app.discovery_report(
         DiscoverySpec(
             listing=listing,
             error_for=lambda f: (f"descoberta:{f.item}", f"{f.error_class}: {f.error}"),
@@ -369,8 +367,7 @@ def test_on_check_abort_sai_um_sem_gravar_plano_e_loga(
     ]
     app = make_app()
     _stub_host(app)
-    install_discovery(
-        app,
+    app.discovery_report(
         DiscoverySpec(
             failures=_failures_of({"imp": falhas}), on_check="abort", max_causes=None
         ),
@@ -378,16 +375,17 @@ def test_on_check_abort_sai_um_sem_gravar_plano_e_loga(
     result, plan = _check(app, tmp_path)
     assert result.exit_code == 1
     assert plan == {}
-    assert logged[-1] == (
-        "comex-fetcher: check abortado, descoberta do grupo imp falhou: "
-        "imp: descoberta desligada; 2026-01: listagem falhou"
-    )
+    assert logged == [
+        "comex-fetcher: descoberta do grupo imp falhou: imp: descoberta desligada",
+        "comex-fetcher: descoberta do grupo imp falhou: 2026-01: listagem falhou",
+        "comex-fetcher: check abortado, descoberta falhou em: imp",
+    ]
 
 
 def test_on_check_abort_sem_falha_checa_normalmente(tmp_path: Path) -> None:
     app = make_app()
     _stub_host(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({}), on_check="abort"))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({}), on_check="abort"))
     result, plan = _check(app, tmp_path)
     assert result.exit_code == 0, result.output
     assert len(plan["items"]) == 2
@@ -401,8 +399,7 @@ def test_on_check_abort_mantem_o_erro_do_sync_com_todas_as_causas(
     ]
     app = make_app()
     _stub_host(app)
-    install_discovery(
-        app,
+    app.discovery_report(
         DiscoverySpec(
             failures=_failures_of({"imp": falhas}), on_check="abort", max_causes=None
         ),
@@ -430,21 +427,17 @@ def test_ligar_duas_vezes_e_declaracao_invalida_sao_recusadas() -> None:
     app = make_app()
     _stub_host(app)
     with pytest.raises(ValueError, match="só um dos dois"):
-        install_discovery(app, DiscoverySpec())
+        app.discovery_report(DiscoverySpec())
     with pytest.raises(ValueError, match="só um dos dois"):
-        install_discovery(
-            app,
+        app.discovery_report(
             DiscoverySpec(failures=_failures_of({}), listing=lambda g: ([], [])),
         )
-    install_discovery(app, DiscoverySpec(failures=_failures_of({})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({})))
     with pytest.raises(ValueError, match="já está ligado"):
-        install_discovery(app, DiscoverySpec(failures=_failures_of({})))
+        app.discovery_report(DiscoverySpec(failures=_failures_of({})))
 
 
-def test_o_check_entry_do_fetcher_so_recebe_o_que_nao_e_sentinela() -> None:
-    app = make_app()
-    _stub_host(app)
-    vistos: list[str] = []
+def _espia_check_entry(app: FetcherApp, vistos: list[str]) -> None:
     original = app.check_entry
 
     def espia(entry: dict, output_dir: Path) -> CheckPlanItem:
@@ -452,7 +445,67 @@ def test_o_check_entry_do_fetcher_so_recebe_o_que_nao_e_sentinela() -> None:
         return original(entry, output_dir)
 
     app.check_entry = espia  # type: ignore[method-assign]
-    install_discovery(app, DiscoverySpec(failures=_failures_of({})))
+
+
+@pytest.mark.parametrize("ligar_antes", [True, False])
+def test_a_ordem_entre_discovery_report_e_a_troca_de_metodos_nao_importa(
+    tmp_path: Path, ligar_antes: bool
+) -> None:
+    """``check_entry`` e ``download_datasets`` atribuídos antes ou depois dão o mesmo."""
+    app = make_app()
+    vistos: list[str] = []
+    spec = DiscoverySpec(failures=_failures_of({"imp": IMP}))
+    if ligar_antes:
+        app.discovery_report(spec)
+    _stub_host(app)
+    _espia_check_entry(app, vistos)
+    if not ligar_antes:
+        app.discovery_report(spec)
+    result, plan = _check(app, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert [(i["id"], i["action"], i["reason"]) for i in plan["items"]] == [
+        ("exp-monthly", "download", "not-present"),
+        ("imp-monthly", "download", "not-present"),
+        ("listing-error:imp:pacote-x", "skip-unavailable", "listing-error"),
+    ]
+    assert vistos == ["exp-monthly", "imp-monthly"]
+    code, summary = _sync(app, tmp_path)
+    assert code == EXIT_SYNC_PARTIAL
+    assert [e["id"] for e in summary["errors"]] == ["descoberta:imp"]
+
+
+def test_metodos_definidos_na_classe_do_fetcher_tambem_valem(tmp_path: Path) -> None:
+    class MeuApp(FetcherApp):
+        def download_datasets(self, entries, output_dir, workers=4, *, force=False):
+            return len(entries), len(entries), []
+
+        def check_entry(self, entry: dict, output_dir: Path) -> CheckPlanItem:
+            raise AssertionError("a sentinela não passa pelo check_entry do fetcher")
+
+        def check_datasets(self, entries, output_dir, workers=4):
+            return super().check_datasets(
+                [e for e in entries if e.get("type") == "listing-error"],
+                output_dir,
+                workers,
+            )
+
+    app = MeuApp(
+        name="comex-fetcher",
+        groups_dict=GROUPS,
+        aliases_dict=ALIASES,
+        list_datasets=sample_list_datasets,
+    )
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    result, plan = _check(app, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert [i["reason"] for i in plan["items"]] == ["listing-error"]
+    code, summary = _sync(app, tmp_path)
+    assert code == EXIT_SYNC_PARTIAL
+    assert [e["id"] for e in summary["errors"]] == ["descoberta:imp"]
+
+
+def test_check_entry_direto_na_sentinela_devolve_o_item_do_plano() -> None:
+    app = make_app()
     sentinela = {"id": "listing-error:g:i", "group": "g", "type": "listing-error"}
     item = app.check_entry(sentinela, Path("."))
     assert (item.action, item.reason, item.dataset) == (
@@ -460,8 +513,95 @@ def test_o_check_entry_do_fetcher_so_recebe_o_que_nao_e_sentinela() -> None:
         "listing-error",
         "g",
     )
-    app.check_entry({"id": "a", "group": "g", "url": "u"}, Path("."))
-    assert vistos == ["a"]
+
+
+# --- Pendência entre comandos, logs, texto do erro, dry-run ----------------------
+
+
+def test_list_seguido_de_sync_de_outro_grupo_nao_acusa_o_grupo_nao_pedido(
+    tmp_path: Path,
+) -> None:
+    app = make_app()
+    _stub_host(app)
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    runner.invoke(_grouped(app.app), ["fd", "list"])
+    app._list_catalog(["imp"])  # um comando que listou e não reportou
+    assert app.discovery is not None and list(app.discovery.pending) == ["imp"]
+    code, summary = _sync(app, tmp_path, "exp")
+    assert code == 0
+    assert summary["errors"] == []
+    assert app.discovery.pending == {}
+
+
+def test_sync_from_plan_nao_herda_pendencia_de_um_comando_anterior(
+    tmp_path: Path,
+) -> None:
+    app = make_app()
+    _stub_host(app)
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    sem_falha = make_app()
+    _stub_host(sem_falha)
+    plano = tmp_path / "plano.json"
+    runner.invoke(sem_falha.app, ["check", "-o", str(tmp_path), "--out", str(plano)])
+    app._list_catalog(["imp"])
+    code, summary = _sync(app, tmp_path, "--from-plan", str(plano))
+    assert code == 0, summary
+    assert summary["errors"] == []
+
+
+def test_cada_falha_gera_uma_linha_error_por_comando_pelo_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: list[str] = []
+    monkeypatch.setattr(
+        discovery.logger, "error", lambda msg, *args: logged.append(msg % args)
+    )
+    falhas = [
+        DiscoveryFailure(group="imp", item="a", error="x", error_class="E"),
+        DiscoveryFailure(group="imp", item="b", error="y", error_class="E"),
+    ]
+    app = make_app()
+    _stub_host(app)
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": falhas})))
+    _sync(app, tmp_path)
+    assert logged == [
+        "comex-fetcher: descoberta do grupo imp falhou: a: E: x",
+        "comex-fetcher: descoberta do grupo imp falhou: b: E: y",
+    ]
+    logged.clear()
+    _check(app, tmp_path)
+    assert len(logged) == 2
+
+
+def test_causa_vazia_nao_deixa_dois_pontos_solto_no_fim(tmp_path: Path) -> None:
+    falha = DiscoveryFailure(group="imp", item="pacote", error="", error_class="E")
+    assert str(falha) == "pacote: E"
+    app = make_app()
+    _stub_host(app)
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": [falha]})))
+    _, summary = _sync(app, tmp_path)
+    assert summary["errors"] == [{"id": "descoberta:imp", "message": "pacote: E"}]
+
+
+def test_dry_run_com_falha_de_descoberta_reporta_e_sai_um(tmp_path: Path) -> None:
+    app = make_app()
+    _stub_host(app)
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    code, summary = _sync(app, tmp_path, "--dry-run")
+    assert code == 1
+    assert [e["id"] for e in summary["errors"]] == ["descoberta:imp"]
+
+
+def test_grupo_sem_nenhuma_entrada_e_com_falha_sai_um_e_reporta_a_causa(
+    tmp_path: Path,
+) -> None:
+    app = make_app(list_datasets=lambda g: [])
+    _stub_host(app)
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    code, summary = _sync(app, tmp_path, "imp")
+    assert code == 1
+    assert [e["id"] for e in summary["errors"]] == ["descoberta:imp"]
+    assert "catálogo vazio" in summary["error"]
 
 
 # --- Paridade com a cópia que o fetcher mantinha ------------------------------
@@ -552,7 +692,6 @@ def _tolerar_da_copia(callback: Any) -> Any:
 
 
 def _app_com_a_copia() -> FetcherApp:
-    from tests.test_sdk import ALIASES, GROUPS
 
     app = _AppComACopia(
         name="comex-fetcher",
@@ -574,7 +713,7 @@ def _app_com_o_gancho() -> FetcherApp:
         [],
     )
     app.check_entry = _AppComACopia.check_entry.__get__(app)
-    install_discovery(app, DiscoverySpec(failures=_failures_of({"imp": IMP})))
+    app.discovery_report(DiscoverySpec(failures=_failures_of({"imp": IMP})))
     return app
 
 

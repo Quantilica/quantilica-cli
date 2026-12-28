@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import Annotated, Any, cast
 from urllib.parse import urlsplit
 
 import httpx2
@@ -50,6 +50,8 @@ from rich.markup import escape
 from rich.rule import Rule
 from rich.table import Table
 
+from quantilica.cli import discovery as _discovery
+from quantilica.cli.discovery import DiscoveryReport, DiscoverySpec
 from quantilica.cli.summary import (
     SUMMARY_SCHEMA_VERSION,
     DownloadStats,
@@ -68,9 +70,6 @@ from quantilica.cli.vigente import (
     converter_selects_versions,
     vigente_view,
 )
-
-if TYPE_CHECKING:
-    from quantilica.cli.discovery import DiscoveryReport, DiscoverySpec
 
 try:
     from quantilica.core.client import default_client as default_client
@@ -1017,10 +1016,9 @@ class FetcherApp:
         self._hosts_check_lock = threading.Lock()
         self._hosts_check_seq = 0
         self._em_check_datasets = False
-        #: Verdadeiro enquanto o ``check`` lista os grupos: o gancho de descoberta
-        #: (``quantilica.cli.discovery``) lê para não derrubar o plano inteiro.
-        self.listing_tolerant = False
-        #: Estado do gancho de descoberta, depois de ``discovery_report``.
+        #: Gancho de descoberta (``discovery_report``): declaração e falhas
+        #: pendentes do comando em curso.
+        self.discovery_spec: DiscoverySpec | None = None
         self.discovery: DiscoveryReport | None = None
         self._check_thread_local: threading.local | None = None
         self._check_clients: list[HttpClient] = []
@@ -1062,12 +1060,29 @@ class FetcherApp:
     def discovery_report(self, spec: DiscoverySpec) -> DiscoveryReport:
         """Liga o gancho de descoberta: falha de listagem vira erro do ``sync``.
 
-        Ver :mod:`quantilica.cli.discovery`. Chame uma vez, depois de trocar por
-        atribuição qualquer método do app.
-        """
-        from quantilica.cli.discovery import install_discovery
+        Ver :mod:`quantilica.cli.discovery`. Pode ser chamado em qualquer ponto,
+        uma vez por app: o host consulta a declaração, não troca métodos.
 
-        return install_discovery(self, spec)
+        Raises:
+            ValueError: Se ``spec`` é inválida ou o gancho já foi ligado.
+        """
+        spec.validate()
+        if self.discovery_spec is not None:
+            raise ValueError(f"{self.name}: o gancho de descoberta já está ligado")
+        self.discovery_spec = spec
+        self.discovery = DiscoveryReport()
+        return self.discovery
+
+    def _reset_discovery(self) -> None:
+        """Esquece falhas de descoberta de um comando anterior no mesmo processo."""
+        if self.discovery is not None:
+            self.discovery.pending.clear()
+
+    def _take_discovery_errors(self) -> list[tuple[str, str]]:
+        """Erros do ``sync`` para as falhas de descoberta pendentes (e as zera)."""
+        if self.discovery_spec is None or self.discovery is None:
+            return []
+        return _discovery.errors(self.discovery_spec, self.discovery.take())
 
     def _analysis_hint(self) -> str:
         """Comando que instala o extra ``analysis`` no ambiente desta CLI.
@@ -2424,6 +2439,8 @@ class FetcherApp:
         Returns:
             The freshness verdict for the entry.
         """
+        if _discovery.is_sentinel(entry):
+            return _discovery.sentinel_item(entry)
         policy = self._freshness_policy()
         item = self._check_entry_http(entry, output_dir, policy)
         if policy is not None and item.policy is None:
@@ -2835,6 +2852,9 @@ class FetcherApp:
         self._check_clients = []
 
         def _worker(index: int, entry: dict[str, Any]) -> None:
+            if _discovery.is_sentinel(entry):
+                results[index] = _discovery.sentinel_item(entry)
+                return
             results[index] = self._check_entry_isolated(entry, output_dir)
             if (index + 1) % 100 == 0 or index + 1 == len(entries):
                 logger.info("[check] %d/%d verificados", index + 1, len(entries))
@@ -2876,19 +2896,20 @@ class FetcherApp:
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Entradas dos grupos pedidos e os grupos que não devolveram nenhuma.
 
-        ``tolerant`` liga ``listing_tolerant`` durante a listagem (o ``check``).
+        Com o gancho de descoberta ligado, a listagem registra as falhas dos
+        grupos; ``tolerant`` (o ``check``) as leva ao plano como sentinelas.
         """
         entries: list[dict[str, Any]] = []
         empty: list[str] = []
-        anterior, self.listing_tolerant = self.listing_tolerant, tolerant
-        try:
-            for group in target_groups:
+        self._reset_discovery()
+        for group in target_groups:
+            if self.discovery_spec is None:
                 found = list(self.list_datasets(group))
-                if not found:
-                    empty.append(group)
-                entries.extend(found)
-        finally:
-            self.listing_tolerant = anterior
+            else:
+                found = _discovery.list_group(self, group, tolerant=tolerant)
+            if not found:
+                empty.append(group)
+            entries.extend(found)
         return entries, empty
 
     def _guard_catalog(
@@ -2957,12 +2978,17 @@ class FetcherApp:
         console = get_console()
         recorder.error = message
         errors: list[tuple[str, str]] = []
+        found = self._take_discovery_errors()
         if not dry_run:
             kwargs: dict[str, Any] = {"workers": workers}
             if force:
                 kwargs["force"] = True
             downloaded, total, errors = self.download_datasets([], output, **kwargs)
-            recorder.total, recorder.succeeded = total, downloaded
+            errors = [*errors, *found]
+            recorder.total, recorder.succeeded = total + len(found), downloaded
+            recorder.errors = errors
+        else:
+            errors = found
             recorder.errors = errors
         console.print(f"[red]Erro:[/red] {escape(message)}")
         if errors:
@@ -2989,9 +3015,11 @@ class FetcherApp:
         """
         console = get_console()
         actual_output = output
-        # Falhas de descoberta que o ``check`` gravou no plano (itens
-        # ``skip-unavailable``/``listing-error``): entram nos erros do sync.
+        # Falhas de descoberta (as do plano gravado pelo ``check``, itens
+        # ``skip-unavailable``/``listing-error``, ou as da listagem deste
+        # comando): entram nos erros do sync.
         listing_errors: list[tuple[str, str]] = []
+        self._reset_discovery()
 
         plan_head_dates: dict[str, dt.date] | None = None
         plan_head_times: dict[str, dt.datetime] | None = None
@@ -3065,6 +3093,7 @@ class FetcherApp:
                     workers=workers,
                     force=force,
                 )
+            listing_errors = self._take_discovery_errors()
 
         recorder.total = len(entries)
 
@@ -3366,6 +3395,7 @@ class FetcherApp:
             empty_message = self._guard_catalog(target_groups, entries, empty)
             # O plugin pode abortar o check por conta própria (ex.: falha de
             # descoberta): ele roda antes da mensagem de catálogo vazio.
+            _discovery.abort_check(self)
             plan = self.check_datasets(entries, actual_output, workers=workers)
             if empty_message is not None:
                 console.print(f"[red]Erro:[/red] {escape(empty_message)}")

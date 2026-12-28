@@ -4,22 +4,25 @@ Uma fonte cujo catálogo vem de uma listagem remota (pacotes do CKAN, bucket, FT
 página) pode falhar sem derrubar o fetcher: o grupo fica sem alguns arquivos e,
 sem tratamento, o ``sync`` sai 0 com menos dados. O gancho faz a falha aparecer:
 
-- ``sync`` direto: cada falha vira um erro ``descoberta:<...>`` do resultado do
-  ``download_datasets``; a saída é 3 (algo baixou) ou 1 (nada baixou).
+- ``sync``: cada falha vira um erro ``descoberta:<...>`` do resultado; a saída é 3
+  (algo baixou) ou 1 (nada baixou). No ``--dry-run`` a saída é 1.
 - ``check``: a falha vira um item ``skip-unavailable`` com motivo
   ``listing-error`` do plano (o ``check`` sai 0 e grava o plano dos demais) e o
   ``sync --from-plan`` o conta como erro. Com ``on_check="abort"`` o ``check``
   sai 1 em vez de gravar o plano.
 
 O fetcher só declara como obter as falhas (:class:`DiscoverySpec`) e liga o
-gancho em uma linha::
+gancho em uma linha, em qualquer ponto da construção do app::
 
     fetcher = FetcherApp(...)
     fetcher.discovery_report(DiscoverySpec(failures=group_failures))
 
-A ligação troca ``list_datasets``, ``download_datasets`` e ``check_entry`` do
-próprio objeto: faça-a depois de qualquer troca desses métodos por atribuição, e
-uma única vez por ``FetcherApp``.
+O tratamento mora no host (``FetcherApp``): a listagem de ``sync`` e ``check``, o
+``check_datasets`` e o fechamento do ``sync`` consultam a declaração. Nenhum
+método do app é trocado, então a ordem das atribuições do fetcher
+(``fetcher.check_entry = ...``) não importa. Cada falha gera uma linha ERROR por
+comando, escrita pelo host com o logger deste módulo; o ``list`` não consulta o
+gancho e não loga.
 """
 
 from __future__ import annotations
@@ -28,16 +31,13 @@ import contextlib
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import typer
 from quantilica.core.logging import get_logger
 
-from quantilica.cli.sdk import LISTING_ERROR_REASON, CheckPlanItem
-
 if TYPE_CHECKING:
-    from quantilica.cli.sdk import FetcherApp
+    from quantilica.cli.sdk import CheckPlanItem, FetcherApp
 
 __all__ = [
     "ERROR_PREFIX",
@@ -45,7 +45,6 @@ __all__ = [
     "DiscoveryFailure",
     "DiscoveryReport",
     "DiscoverySpec",
-    "install_discovery",
 ]
 
 logger = get_logger(__name__)
@@ -79,7 +78,7 @@ class DiscoveryFailure:
     dataset: str | None = None
 
     def __str__(self) -> str:
-        """``<item>: <classe>: <causa>``, sem as partes vazias."""
+        """``<item>: <classe>: <causa>``, sem as partes vazias nem ``": "`` solto."""
         return ": ".join(p for p in (self.item, self.error_class, self.error) if p)
 
 
@@ -94,7 +93,8 @@ class DiscoverySpec:
             ``list_datasets`` do app listou o grupo (a fonte guarda as falhas da
             última listagem).
         listing: ``grupo -> (entradas, falhas)``, para quem só obtém as falhas
-            ao listar; substitui o ``list_datasets`` do app.
+            ao listar; no ``sync`` e no ``check`` o host o chama no lugar do
+            ``list_datasets`` do app.
         groups: ``grupo pedido -> grupos canônicos`` cujas falhas consultar
             (padrão: o próprio grupo). Só vale com ``failures``.
         on_check: ``"tolerate"`` (padrão) leva a falha ao plano como sentinela;
@@ -119,10 +119,17 @@ class DiscoverySpec:
     max_causes: int | None = 5
     tolerate: Callable[[], AbstractContextManager[Any]] | None = None
 
+    def validate(self) -> None:
+        """Recusa a declaração com ``failures`` e ``listing`` juntos ou nenhum."""
+        if (self.failures is None) == (self.listing is None):
+            raise ValueError(
+                "DiscoverySpec: declare failures ou listing, só um dos dois"
+            )
+
 
 @dataclass
 class DiscoveryReport:
-    """Falhas vistas ao listar e ainda não reportadas, por grupo canônico."""
+    """Falhas vistas na listagem do comando em curso e ainda não reportadas."""
 
     pending: dict[str, list[DiscoveryFailure]] = field(default_factory=dict)
 
@@ -130,6 +137,11 @@ class DiscoveryReport:
         """Devolve as falhas pendentes e zera o estado."""
         pending, self.pending = self.pending, {}
         return pending
+
+
+def is_sentinel(entry: dict[str, Any]) -> bool:
+    """A entrada é a sentinela que o ``check`` leva ao plano?"""
+    return entry.get("type") == LISTING_ERROR_TYPE
 
 
 def sentinel(failure: DiscoveryFailure) -> dict[str, Any]:
@@ -146,27 +158,10 @@ def sentinel(failure: DiscoveryFailure) -> dict[str, Any]:
     }
 
 
-def _group_cause(failures: list[DiscoveryFailure], max_causes: int | None) -> str:
-    causes = [str(f) for f in failures]
-    shown = causes if max_causes is None else causes[:max_causes]
-    text = "; ".join(shown)
-    rest = len(causes) - len(shown)
-    return f"{text}; (+{rest} falha(s))" if rest > 0 else text
-
-
-def _errors(
-    spec: DiscoverySpec, pending: dict[str, list[DiscoveryFailure]]
-) -> list[tuple[str, str]]:
-    if spec.error_for is not None:
-        return [spec.error_for(f) for group in sorted(pending) for f in pending[group]]
-    return [
-        (f"{ERROR_PREFIX}:{group}", _group_cause(pending[group], spec.max_causes))
-        for group in sorted(pending)
-    ]
-
-
-def _sentinel_item(entry: dict[str, Any]) -> CheckPlanItem:
+def sentinel_item(entry: dict[str, Any]) -> CheckPlanItem:
     """Item do plano para a sentinela: sobrevive à reclassificação do plano."""
+    from quantilica.cli.sdk import LISTING_ERROR_REASON, CheckPlanItem
+
     return CheckPlanItem(
         dataset=str(entry.get("group") or "datasets"),
         id=str(entry.get("id", "unknown")),
@@ -183,96 +178,81 @@ def _sentinel_item(entry: dict[str, Any]) -> CheckPlanItem:
     )
 
 
-class _Hook:
-    """Os métodos do ``app`` que o gancho troca, com o estado de uma instalação."""
-
-    def __init__(self, app: FetcherApp, spec: DiscoverySpec) -> None:
-        self.app = app
-        self.spec = spec
-        self.report = DiscoveryReport()
-        self.list_inner = app.list_datasets
-        self.download_inner = app.download_datasets
-        self.check_entry_inner = app.check_entry
-        self.check_datasets_inner = app.check_datasets
-
-    def _seen(self, group: str) -> tuple[list[dict[str, Any]], dict[str, list[Any]]]:
-        """Entradas do grupo e as falhas vistas, por grupo canônico."""
-        spec = self.spec
-        if spec.listing is not None:
-            listed, found = spec.listing(group)
-            return list(listed), {group: list(found)}
-        assert spec.failures is not None
-        entries = list(self.list_inner(group))
-        canons = spec.groups(group) if spec.groups is not None else [group]
-        return entries, {canon: list(spec.failures(canon)) for canon in canons}
-
-    def list_group(self, group: str) -> list[dict[str, Any]]:
-        tolerant = self.app.listing_tolerant
-        spec = self.spec
-        with (
-            spec.tolerate() if tolerant and spec.tolerate else contextlib.nullcontext()
-        ):
-            entries, seen = self._seen(group)
-        for canon, failures in seen.items():
-            if not failures:
-                self.report.pending.pop(canon, None)
-                continue
-            for failure in failures:
-                logger.error(
-                    "%s: descoberta do grupo %s falhou: %s",
-                    self.app.name,
-                    canon,
-                    failure,
-                )
-            if tolerant and spec.on_check == "tolerate":
-                entries = [*entries, *(sentinel(f) for f in failures)]
-            else:
-                self.report.pending[canon] = failures
-        return entries
-
-    def download_datasets(
-        self, *args: Any, **kwargs: Any
-    ) -> tuple[int, int, list[Any]]:
-        pending = self.report.take()
-        downloaded, total, errors = self.download_inner(*args, **kwargs)
-        found = _errors(self.spec, pending)
-        return downloaded, total + len(found), [*errors, *found]
-
-    def check_entry(self, entry: dict[str, Any], output_dir: Path) -> CheckPlanItem:
-        if entry.get("type") == LISTING_ERROR_TYPE:
-            return _sentinel_item(entry)
-        return self.check_entry_inner(entry, output_dir)
-
-    def check_datasets(self, *args: Any, **kwargs: Any) -> Any:
-        pending = self.report.take()
-        if pending:
-            for group in sorted(pending):
-                logger.error(
-                    "%s: check abortado, descoberta do grupo %s falhou: %s",
-                    self.app.name,
-                    group,
-                    _group_cause(pending[group], None),
-                )
-            raise typer.Exit(1)
-        return self.check_datasets_inner(*args, **kwargs)
+def _group_cause(failures: list[DiscoveryFailure], max_causes: int | None) -> str:
+    causes = [str(f) for f in failures]
+    shown = causes if max_causes is None else causes[:max_causes]
+    text = "; ".join(shown)
+    rest = len(causes) - len(shown)
+    return f"{text}; (+{rest} falha(s))" if rest > 0 else text
 
 
-def install_discovery(app: FetcherApp, spec: DiscoverySpec) -> DiscoveryReport:
-    """Liga o gancho de descoberta em ``app`` (ver o módulo).
+def errors(
+    spec: DiscoverySpec, pending: dict[str, list[DiscoveryFailure]]
+) -> list[tuple[str, str]]:
+    """Os erros do ``sync`` para as falhas pendentes (id, mensagem), por grupo."""
+    if spec.error_for is not None:
+        return [spec.error_for(f) for group in sorted(pending) for f in pending[group]]
+    return [
+        (f"{ERROR_PREFIX}:{group}", _group_cause(pending[group], spec.max_causes))
+        for group in sorted(pending)
+    ]
+
+
+def _seen(
+    app: FetcherApp, spec: DiscoverySpec, group: str
+) -> tuple[list[dict[str, Any]], dict[str, list[DiscoveryFailure]]]:
+    """Entradas do grupo e as falhas vistas, por grupo canônico."""
+    if spec.listing is not None:
+        listed, found = spec.listing(group)
+        return list(listed), {group: list(found)}
+    assert spec.failures is not None
+    entries = list(app.list_datasets(group))
+    canons = spec.groups(group) if spec.groups is not None else [group]
+    return entries, {canon: list(spec.failures(canon)) for canon in canons}
+
+
+def list_group(app: FetcherApp, group: str, *, tolerant: bool) -> list[dict[str, Any]]:
+    """Lista o grupo para o ``sync`` ou o ``check`` e registra as falhas.
+
+    No ``check`` tolerante (``tolerant`` e ``on_check="tolerate"``) cada falha
+    entra como sentinela no fim das entradas do grupo; nos demais casos fica
+    pendente em ``app.discovery`` até o comando reportá-la. Cada falha gera uma
+    linha ERROR.
+    """
+    spec, report = app.discovery_spec, app.discovery
+    assert spec is not None and report is not None
+    scope = spec.tolerate() if tolerant and spec.tolerate else contextlib.nullcontext()
+    with scope:
+        entries, seen = _seen(app, spec, group)
+    for canon, failures in seen.items():
+        if not failures:
+            report.pending.pop(canon, None)
+            continue
+        for failure in failures:
+            logger.error(
+                "%s: descoberta do grupo %s falhou: %s", app.name, canon, failure
+            )
+        if tolerant and spec.on_check == "tolerate":
+            entries = [*entries, *(sentinel(f) for f in failures)]
+        else:
+            report.pending[canon] = failures
+    return entries
+
+
+def abort_check(app: FetcherApp) -> None:
+    """``check`` com ``on_check="abort"``: sai 1 se a listagem teve falha.
 
     Raises:
-        ValueError: Se ``spec`` não declara exatamente um de ``failures`` e
-            ``listing``, ou se o gancho já foi ligado neste ``app``.
+        typer.Exit: Com código 1, depois de uma linha ERROR com os grupos.
     """
-    if (spec.failures is None) == (spec.listing is None):
-        raise ValueError("DiscoverySpec: declare failures ou listing, só um dos dois")
-    if app.discovery is not None:
-        raise ValueError(f"{app.name}: o gancho de descoberta já está ligado")
-    hook = _Hook(app, spec)
-    app.list_datasets = hook.list_group
-    app.download_datasets = hook.download_datasets  # type: ignore[method-assign]
-    app.check_entry = hook.check_entry  # type: ignore[method-assign]
-    if spec.on_check == "abort":
-        app.check_datasets = hook.check_datasets  # type: ignore[method-assign]
-    app.discovery = hook.report
-    return hook.report
+    spec, report = app.discovery_spec, app.discovery
+    if spec is None or report is None or spec.on_check != "abort":
+        return
+    pending = report.take()
+    if pending:
+        logger.error(
+            "%s: check abortado, descoberta falhou em: %s",
+            app.name,
+            ", ".join(sorted(pending)),
+        )
+        raise typer.Exit(1)
