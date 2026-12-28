@@ -553,3 +553,43 @@ def test_doctor_apelido_instalado_nao_reinstala(ambiente):
     assert result.exit_code == 0
     assert ambiente.installs == []
     assert "instaladas e ativas" in result.output
+
+
+def _fingir_prefixo(monkeypatch, tmp_path: Path, com_geracao: bool) -> None:
+    import sys
+
+    geracao = tmp_path / "geracoes" / "g1"
+    prefixo = geracao / "venv"
+    prefixo.mkdir(parents=True)
+    if com_geracao:
+        (geracao / "geracao.json").write_text("{}")
+    monkeypatch.setattr(sys, "prefix", str(prefixo))
+
+
+@pytest.mark.parametrize("comando", ["install", "uninstall"])
+def test_install_uninstall_recusados_em_geracao(
+    comando: str, temp_config_dir: Path, tmp_path: Path, monkeypatch
+):
+    from quantilica.cli.cli import app
+
+    _fingir_prefixo(monkeypatch, tmp_path, com_geracao=True)
+    with patch(
+        "quantilica.cli.sources.get_installed_entry_points", return_value={"comex"}
+    ):
+        result = CliRunner().invoke(app, [comando, "comex"])
+    assert result.exit_code == 1
+    assert "quantilica runner update" in result.output
+
+
+def test_install_fora_de_geracao_segue_normal(
+    temp_config_dir: Path, tmp_path: Path, monkeypatch
+):
+    from quantilica.cli.cli import app
+
+    _fingir_prefixo(monkeypatch, tmp_path, com_geracao=False)
+    with patch(
+        "quantilica.cli.sources.get_installed_entry_points", return_value={"comex"}
+    ):
+        result = CliRunner().invoke(app, ["install", "comex", "--no-exec"])
+    assert result.exit_code == 0
+    assert "já está instalada" in result.output

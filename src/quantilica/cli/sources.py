@@ -727,6 +727,22 @@ def _translate_state(registered: dict[str, str]) -> bool:
 
 
 @app.command("install")
+def _recusar_em_geracao(comando: str) -> None:
+    """Sai com 1 se o interpretador roda numa geração do runner.
+
+    Uma geração é um ambiente imutável: tem `geracao.json` ao lado do
+    `sys.prefix`. Instalar ou remover pacotes ali deixaria o ambiente diferente
+    do lock; a atualização é feita por `quantilica runner update`.
+    """
+    if (Path(sys.prefix).parent / "geracao.json").is_file():
+        console.print(
+            f"[red]Erro:[/red] 'quantilica {comando}' não pode alterar uma geração "
+            "do runner (ambiente imutável).\n"
+            "Use 'quantilica runner update' para atualizar o ambiente."
+        )
+        raise typer.Exit(1)
+
+
 def cmd_install(
     source: str = typer.Argument(
         ..., help="Nome da fonte/fetcher a instalar (ex: comex, rtn)"
@@ -755,6 +771,7 @@ def cmd_install(
     ] = False,
 ) -> None:
     """Instala uma fonte de dados (fetcher) sob demanda."""
+    _recusar_em_geracao("install")
     registry = _merged_registry(refresh)
     dist_name = resolve_dist(source, registry)
     spec = _dist_spec(dist_name, extra or [])
@@ -835,6 +852,7 @@ def cmd_uninstall(
     ] = False,
 ) -> None:
     """Desinstala uma fonte de dados (fetcher)."""
+    _recusar_em_geracao("uninstall")
     registry = _merged_registry(refresh)
     dist_name = resolve_dist(source, registry)
 

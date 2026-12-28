@@ -14,6 +14,7 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 ### Alterado
 
 - **`default_client` vem de `quantilica.core.client`** (aceita `min_timeout`) e `quantilica.cli.sdk` o reexporta: o caminho de import antigo segue valendo e a configuração do cliente (cabeçalhos, tentativas, prazo, verificação TLS e as variáveis `QUANTILICA_*`) não mudou. Com um `quantilica-core` que ainda não tem `quantilica.core.client`, o cli usa uma cópia de reserva interna.
+- **`quantilica install` e `quantilica uninstall` recusam rodar dentro de uma geração do runner**: quando existe `geracao.json` ao lado do `sys.prefix`, os dois saem com 1 e mandam usar `quantilica runner update`. Fora de uma geração nada muda.
 
 ### Descontinuado
 
