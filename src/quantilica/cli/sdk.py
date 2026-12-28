@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 from urllib.parse import urlsplit
 
 import httpx2
@@ -68,6 +68,9 @@ from quantilica.cli.vigente import (
     converter_selects_versions,
     vigente_view,
 )
+
+if TYPE_CHECKING:
+    from quantilica.cli.discovery import DiscoveryReport, DiscoverySpec
 
 try:
     from quantilica.core.client import default_client as default_client
@@ -1010,6 +1013,11 @@ class FetcherApp:
         self._hosts_check_lock = threading.Lock()
         self._hosts_check_seq = 0
         self._em_check_datasets = False
+        #: Verdadeiro enquanto o ``check`` lista os grupos: o gancho de descoberta
+        #: (``quantilica.cli.discovery``) lê para não derrubar o plano inteiro.
+        self.listing_tolerant = False
+        #: Estado do gancho de descoberta, depois de ``discovery_report``.
+        self.discovery: DiscoveryReport | None = None
         self._check_thread_local: threading.local | None = None
         self._check_clients: list[HttpClient] = []
         self._check_clients_lock = threading.Lock()
@@ -1046,6 +1054,16 @@ class FetcherApp:
             **kwargs: Extra options forwarded to ``typer.Typer.command()``.
         """
         self.app.command(name=name, **kwargs)(cmd_func)
+
+    def discovery_report(self, spec: DiscoverySpec) -> DiscoveryReport:
+        """Liga o gancho de descoberta: falha de listagem vira erro do ``sync``.
+
+        Ver :mod:`quantilica.cli.discovery`. Chame uma vez, depois de trocar por
+        atribuição qualquer método do app.
+        """
+        from quantilica.cli.discovery import install_discovery
+
+        return install_discovery(self, spec)
 
     def _analysis_hint(self) -> str:
         """Comando que instala o extra ``analysis`` no ambiente desta CLI.
@@ -2850,16 +2868,23 @@ class FetcherApp:
         )
 
     def _list_catalog(
-        self, target_groups: list[str]
+        self, target_groups: list[str], *, tolerant: bool = False
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """Entradas dos grupos pedidos e os grupos que não devolveram nenhuma."""
+        """Entradas dos grupos pedidos e os grupos que não devolveram nenhuma.
+
+        ``tolerant`` liga ``listing_tolerant`` durante a listagem (o ``check``).
+        """
         entries: list[dict[str, Any]] = []
         empty: list[str] = []
-        for group in target_groups:
-            found = list(self.list_datasets(group))
-            if not found:
-                empty.append(group)
-            entries.extend(found)
+        anterior, self.listing_tolerant = self.listing_tolerant, tolerant
+        try:
+            for group in target_groups:
+                found = list(self.list_datasets(group))
+                if not found:
+                    empty.append(group)
+                entries.extend(found)
+        finally:
+            self.listing_tolerant = anterior
         return entries, empty
 
     def _guard_catalog(
@@ -3333,7 +3358,7 @@ class FetcherApp:
                 console.print(f"Grupos válidos: {', '.join(self.all_keys)}")
                 raise typer.Exit(1) from None
 
-            entries, empty = self._list_catalog(target_groups)
+            entries, empty = self._list_catalog(target_groups, tolerant=True)
             empty_message = self._guard_catalog(target_groups, entries, empty)
             # O plugin pode abortar o check por conta própria (ex.: falha de
             # descoberta): ele roda antes da mensagem de catálogo vazio.

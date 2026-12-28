@@ -5,6 +5,16 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Adicionado
+
+- **Gancho de descoberta (`quantilica.cli.discovery`, `FetcherApp.discovery_report`)**: o host passa a fazer a falha de listagem de um fetcher aparecer, em vez de cada fetcher copiar o remendo. O fetcher declara como obter as falhas (`DiscoverySpec`: `failures` por grupo ou `listing` que devolve entradas e falhas juntas) e o host gera a entrada sentinela do `check`, o erro `descoberta:<grupo>` do `sync` e a tolerância do `check`, sem estado global e sem trocar o callback do comando. No `sync` direto cada falha vira erro do resultado (saída 3 se algo baixou, 1 se nada baixou); no `check`, um item `skip-unavailable`/`listing-error` do plano (o `check` sai 0 e o `sync --from-plan` o conta como erro), ou, com `on_check="abort"`, saída 1 sem gravar plano. `error_for` escolhe o id e a mensagem do erro por falha, `max_causes` limita as causas citadas por grupo, `groups` expande o grupo pedido em canônicos e `tolerate` envolve a listagem do `check`. `FetcherApp.listing_tolerant` informa que a listagem em curso é a do `check`.
+
+### Alterado
+
+- **`default_client` vem de `quantilica.core.client`** (aceita `min_timeout`) e `quantilica.cli.sdk` o reexporta: o caminho de import antigo segue valendo e a configuração do cliente (cabeçalhos, tentativas, prazo, verificação TLS e as variáveis `QUANTILICA_*`) não mudou. Com um `quantilica-core` que ainda não tem `quantilica.core.client`, o cli usa uma cópia de reserva interna.
+
 ## [0.37.1] - 2026-12-23
 
 ### Alterado
