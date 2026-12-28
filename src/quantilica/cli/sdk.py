@@ -1058,31 +1058,12 @@ class FetcherApp:
         self.app.command(name=name, **kwargs)(cmd_func)
 
     def discovery_report(self, spec: DiscoverySpec) -> DiscoveryReport:
-        """Liga o gancho de descoberta: falha de listagem vira erro do ``sync``.
+        """Liga o gancho de descoberta (ver :mod:`quantilica.cli.discovery`).
 
-        Ver :mod:`quantilica.cli.discovery`. Pode ser chamado em qualquer ponto,
-        uma vez por app: o host consulta a declaração, não troca métodos.
-
-        Raises:
-            ValueError: Se ``spec`` é inválida ou o gancho já foi ligado.
+        Pode ser chamado em qualquer ponto, uma vez por app; levanta
+        ``ValueError`` se ``spec`` é inválida ou o gancho já está ligado.
         """
-        spec.validate()
-        if self.discovery_spec is not None:
-            raise ValueError(f"{self.name}: o gancho de descoberta já está ligado")
-        self.discovery_spec = spec
-        self.discovery = DiscoveryReport()
-        return self.discovery
-
-    def _reset_discovery(self) -> None:
-        """Esquece falhas de descoberta de um comando anterior no mesmo processo."""
-        if self.discovery is not None:
-            self.discovery.pending.clear()
-
-    def _take_discovery_errors(self) -> list[tuple[str, str]]:
-        """Erros do ``sync`` para as falhas de descoberta pendentes (e as zera)."""
-        if self.discovery_spec is None or self.discovery is None:
-            return []
-        return _discovery.errors(self.discovery_spec, self.discovery.take())
+        return _discovery.attach(self, spec)
 
     def _analysis_hint(self) -> str:
         """Comando que instala o extra ``analysis`` no ambiente desta CLI.
@@ -2896,17 +2877,13 @@ class FetcherApp:
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Entradas dos grupos pedidos e os grupos que não devolveram nenhuma.
 
-        Com o gancho de descoberta ligado, a listagem registra as falhas dos
-        grupos; ``tolerant`` (o ``check``) as leva ao plano como sentinelas.
+        ``tolerant`` (o ``check``): o gancho de descoberta leva as falhas ao plano.
         """
         entries: list[dict[str, Any]] = []
         empty: list[str] = []
-        self._reset_discovery()
+        _discovery.reset(self)
         for group in target_groups:
-            if self.discovery_spec is None:
-                found = list(self.list_datasets(group))
-            else:
-                found = _discovery.list_group(self, group, tolerant=tolerant)
+            found = _discovery.list_group(self, group, tolerant=tolerant)
             if not found:
                 empty.append(group)
             entries.extend(found)
@@ -2978,7 +2955,7 @@ class FetcherApp:
         console = get_console()
         recorder.error = message
         errors: list[tuple[str, str]] = []
-        found = self._take_discovery_errors()
+        found = _discovery.take_errors(self)
         if not dry_run:
             kwargs: dict[str, Any] = {"workers": workers}
             if force:
@@ -3015,11 +2992,9 @@ class FetcherApp:
         """
         console = get_console()
         actual_output = output
-        # Falhas de descoberta (as do plano gravado pelo ``check``, itens
-        # ``skip-unavailable``/``listing-error``, ou as da listagem deste
-        # comando): entram nos erros do sync.
+        # Falhas de descoberta (do plano do ``check`` ou da listagem): erros do sync.
         listing_errors: list[tuple[str, str]] = []
-        self._reset_discovery()
+        _discovery.reset(self)
 
         plan_head_dates: dict[str, dt.date] | None = None
         plan_head_times: dict[str, dt.datetime] | None = None
@@ -3093,7 +3068,7 @@ class FetcherApp:
                     workers=workers,
                     force=force,
                 )
-            listing_errors = self._take_discovery_errors()
+            listing_errors = _discovery.take_errors(self)
 
         recorder.total = len(entries)
 

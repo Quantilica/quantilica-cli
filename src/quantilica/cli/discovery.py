@@ -139,6 +139,33 @@ class DiscoveryReport:
         return pending
 
 
+def attach(app: FetcherApp, spec: DiscoverySpec) -> DiscoveryReport:
+    """Guarda a declaração no ``app`` (``FetcherApp.discovery_report``).
+
+    Raises:
+        ValueError: Se ``spec`` é inválida ou o gancho já está ligado.
+    """
+    spec.validate()
+    if app.discovery_spec is not None:
+        raise ValueError(f"{app.name}: o gancho de descoberta já está ligado")
+    app.discovery_spec = spec
+    app.discovery = DiscoveryReport()
+    return app.discovery
+
+
+def reset(app: FetcherApp) -> None:
+    """Esquece as falhas de um comando anterior no mesmo processo."""
+    if app.discovery is not None:
+        app.discovery.pending.clear()
+
+
+def take_errors(app: FetcherApp) -> list[tuple[str, str]]:
+    """Erros do ``sync`` para as falhas pendentes (e as zera)."""
+    if app.discovery_spec is None or app.discovery is None:
+        return []
+    return errors(app.discovery_spec, app.discovery.take())
+
+
 def is_sentinel(entry: dict[str, Any]) -> bool:
     """A entrada é a sentinela que o ``check`` leva ao plano?"""
     return entry.get("type") == LISTING_ERROR_TYPE
@@ -214,13 +241,16 @@ def _seen(
 def list_group(app: FetcherApp, group: str, *, tolerant: bool) -> list[dict[str, Any]]:
     """Lista o grupo para o ``sync`` ou o ``check`` e registra as falhas.
 
+    Sem o gancho ligado, é só o ``list_datasets`` do app.
+
     No ``check`` tolerante (``tolerant`` e ``on_check="tolerate"``) cada falha
     entra como sentinela no fim das entradas do grupo; nos demais casos fica
     pendente em ``app.discovery`` até o comando reportá-la. Cada falha gera uma
     linha ERROR.
     """
     spec, report = app.discovery_spec, app.discovery
-    assert spec is not None and report is not None
+    if spec is None or report is None:
+        return list(app.list_datasets(group))
     scope = spec.tolerate() if tolerant and spec.tolerate else contextlib.nullcontext()
     with scope:
         entries, seen = _seen(app, spec, group)
