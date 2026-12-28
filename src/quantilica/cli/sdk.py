@@ -72,7 +72,9 @@ from quantilica.cli.vigente import (
 )
 
 try:
-    from quantilica.core.client import default_client as default_client
+    from quantilica.core.client import (  # pyright: ignore[reportMissingImports]
+        default_client as default_client,
+    )
 except ModuleNotFoundError as _exc:
     # Só a ausência do módulo (core que ainda não o traz) usa a cópia de reserva;
     # um defeito dentro do módulo novo precisa aparecer.

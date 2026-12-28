@@ -63,13 +63,15 @@ def _sync(app: FetcherApp, tmp_path: Path, *extra: str) -> tuple[int, dict[str, 
         _grouped(app.app),
         ["fd", "sync", "-o", str(tmp_path), "--summary-json", str(out), *extra],
     )
-    return result.exit_code, json.loads(out.read_text()) if out.exists() else {}
+    return result.exit_code, json.loads(
+        out.read_text(encoding="utf-8")
+    ) if out.exists() else {}
 
 
 def _check(app: FetcherApp, tmp_path: Path) -> tuple[Any, dict[str, Any]]:
     plan = tmp_path / "plano.json"
     result = runner.invoke(app.app, ["check", "-o", str(tmp_path), "--out", str(plan)])
-    return result, json.loads(plan.read_text()) if plan.exists() else {}
+    return result, json.loads(plan.read_text(encoding="utf-8")) if plan.exists() else {}
 
 
 def _failures_of(table: dict[str, list[DiscoveryFailure]]):
