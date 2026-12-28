@@ -12,10 +12,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from quantilica.core import client as core_client
 from quantilica.core.http import HttpClient, resolve_verify_from_env
 
 from quantilica.cli import _client_legado, sdk
+
+try:
+    from quantilica.core import client as core_client
+except ImportError:  # quantilica-core anterior à 0.43.0 (o piso ainda o admite)
+    core_client = None
+
+_precisa_do_core_novo = pytest.mark.skipif(
+    core_client is None, reason="quantilica-core sem quantilica.core.client"
+)
 
 _VARIAVEIS = (
     "QUANTILICA_CA_BUNDLE",
@@ -69,6 +77,7 @@ def _ambiente_limpo(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(nome, raising=False)
 
 
+@_precisa_do_core_novo
 def test_o_caminho_antigo_reexporta_o_do_core() -> None:
     assert sdk.default_client is core_client.default_client
     assert "default_client" in sdk.__all__
