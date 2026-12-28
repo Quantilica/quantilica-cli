@@ -1,9 +1,10 @@
 """``default_client`` para ``quantilica-core`` sem ``quantilica.core.client``.
 
-Cópia transitória: o cliente padrão mora em ``quantilica.core.client`` desde o
-``quantilica-core`` 0.43.0 e o ``quantilica.cli.sdk`` o reexporta de lá. Este
-módulo só é usado com um core mais velho e sai quando o piso do
-``quantilica-core`` no ``pyproject.toml`` subir para 0.43.0 ou mais.
+Cópia transitória: o cliente padrão mora em ``quantilica.core.client``, na
+versão do ``quantilica-core`` que traz esse módulo, e o ``quantilica.cli.sdk`` o
+reexporta de lá. Este módulo só é usado com um core mais velho e sai quando o
+piso do ``quantilica-core`` no ``pyproject.toml`` subir para uma versão que o
+tenha.
 """
 
 from __future__ import annotations

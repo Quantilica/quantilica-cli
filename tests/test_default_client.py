@@ -18,7 +18,7 @@ from quantilica.cli import _client_legado, sdk
 
 try:
     from quantilica.core import client as core_client
-except ImportError:  # quantilica-core anterior à 0.43.0 (o piso ainda o admite)
+except ImportError:  # quantilica-core sem quantilica.core.client (o piso ainda o admite)
     core_client = None
 
 _precisa_do_core_novo = pytest.mark.skipif(
