@@ -34,7 +34,6 @@ from quantilica.core.http import (
     HttpStatusError,
     ProgressCallback,
     is_remote_more_recent,
-    resolve_verify_from_env,
 )
 from quantilica.core.logging import get_logger
 from quantilica.core.manifests import manifest_sidecar_path, read_sidecar_source_meta
@@ -69,6 +68,11 @@ from quantilica.cli.vigente import (
     converter_selects_versions,
     vigente_view,
 )
+
+try:
+    from quantilica.core.client import default_client as default_client
+except ImportError:  # quantilica-core anterior à 0.43.0
+    from quantilica.cli._client_legado import default_client as default_client
 
 logger = get_logger(__name__)
 
@@ -695,47 +699,6 @@ def plan_listing_errors(plan: CheckPlan) -> list[tuple[str, str]]:
             )
         )
     return found
-
-
-def default_client() -> HttpClient:
-    """Create a default HttpClient with standard configuration.
-
-    TLS verification and retry budget can be overridden via environment:
-
-    - ``QUANTILICA_CA_BUNDLE``: path to a custom CA bundle.
-    - ``QUANTILICA_SSL_VERIFY``: ``0``/``false`` disables verification
-      (ops escape hatch for hosts with broken chains — never default);
-      a path uses it as CA bundle.
-    - ``QUANTILICA_HTTP_ATTEMPTS`` / ``QUANTILICA_HTTP_TIMEOUT`` /
-      ``QUANTILICA_HTTP_RETRY_DELAY``: retry budget overrides.
-    - ``QUANTILICA_HTTP_MAX_RESUMES``: teto de retomadas com progresso de
-      downloads interrompidos (default do ``HttpClient`` quando ausente).
-
-    Returns:
-        A pre-configured HttpClient instance (browser-like WAF headers + pooling).
-    """
-    verify = resolve_verify_from_env()
-    if verify is False:
-        logger.warning(
-            "TLS verification disabled via QUANTILICA_SSL_VERIFY — "
-            "use only for hosts with broken chains"
-        )
-    attempts = int(os.environ.get("QUANTILICA_HTTP_ATTEMPTS", "5"))
-    timeout = float(os.environ.get("QUANTILICA_HTTP_TIMEOUT", "180.0"))
-    retry_base_delay = float(os.environ.get("QUANTILICA_HTTP_RETRY_DELAY", "2.0"))
-    # Só repassado quando definido: preserva o default do core.
-    extra: dict[str, Any] = {}
-    max_resumes = os.environ.get("QUANTILICA_HTTP_MAX_RESUMES", "").strip()
-    if max_resumes:
-        extra["max_resumes"] = int(max_resumes)
-    return HttpClient(
-        timeout=timeout,
-        verify=verify,
-        attempts=attempts,
-        retry_base_delay=retry_base_delay,
-        emulate_browser=True,
-        **extra,
-    )
 
 
 def _connect_failure(exc: BaseException | None) -> BaseException | None:
