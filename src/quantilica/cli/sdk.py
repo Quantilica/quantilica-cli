@@ -74,7 +74,11 @@ if TYPE_CHECKING:
 
 try:
     from quantilica.core.client import default_client as default_client
-except ImportError:  # quantilica-core anterior à 0.43.0
+except ModuleNotFoundError as _exc:
+    # Só a ausência do módulo (core que ainda não o traz) usa a cópia de reserva;
+    # um defeito dentro do módulo novo precisa aparecer.
+    if _exc.name != "quantilica.core.client":
+        raise
     from quantilica.cli._client_legado import default_client as default_client
 
 logger = get_logger(__name__)

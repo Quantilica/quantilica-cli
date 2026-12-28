@@ -176,3 +176,66 @@ def test_core_sem_o_modulo_novo_usa_a_copia_do_cli() -> None:
         env=ambiente,
     ).stdout.split()
     assert saida == ["quantilica.cli._client_legado", "300.0"]
+
+
+_FINDER = """
+import importlib.abc, importlib.util, sys
+
+
+class Quebrado(importlib.abc.Loader):
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        raise {erro}
+
+
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name == "quantilica.core.client":
+            return importlib.util.spec_from_loader(name, Quebrado())
+
+
+sys.meta_path.insert(0, Finder())
+try:
+    import quantilica.cli.sdk as sdk
+except BaseException as exc:
+    print(type(exc).__name__, exc)
+else:
+    print("importou", sdk.default_client.__module__)
+"""
+
+
+def _importa_com_core_client_quebrado(erro: str) -> str:
+    ambiente = {k: v for k, v in os.environ.items() if k not in _VARIAVEIS}
+    return subprocess.run(
+        [sys.executable, "-c", _FINDER.format(erro=erro)],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=ambiente,
+    ).stdout.strip()
+
+
+def test_defeito_de_import_dentro_do_modulo_novo_nao_cai_na_reserva() -> None:
+    saida = _importa_com_core_client_quebrado(
+        "ImportError(\"cannot import name 'algo_novo' from 'quantilica.core.http'\")"
+    )
+    assert saida == (
+        "ImportError cannot import name 'algo_novo' from 'quantilica.core.http'"
+    )
+
+
+def test_modulo_ausente_dentro_do_modulo_novo_tambem_nao_cai_na_reserva() -> None:
+    saida = _importa_com_core_client_quebrado(
+        "ModuleNotFoundError('No module named outro', name='outro')"
+    )
+    assert saida == "ModuleNotFoundError No module named outro"
+
+
+def test_so_a_ausencia_do_proprio_modulo_usa_a_reserva() -> None:
+    saida = _importa_com_core_client_quebrado(
+        "ModuleNotFoundError('No module named quantilica.core.client',"
+        " name='quantilica.core.client')"
+    )
+    assert saida == "importou quantilica.cli._client_legado"
