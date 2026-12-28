@@ -5,6 +5,15 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.38.1] - 2026-12-28
+
+A 0.38.0 não chegou a ser publicada; esta versão a substitui, com as mesmas mudanças e as duas correções abaixo.
+
+### Corrigido
+
+- **Verificação de tipos com um `quantilica-core` anterior ao que traz `quantilica.core.client`**: o import condicional de `default_client` (que tem cópia de reserva) deixa de ser reprovado.
+- **Teste do gancho de descoberta no Windows**: o resumo JSON é lido em UTF-8.
+
 ## [0.38.0] - 2026-12-28
 
 ### Adicionado
