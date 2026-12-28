@@ -120,9 +120,7 @@ def test_without_analytics_says_what_to_install(
 @pytest.fixture
 def corpus(tmp_path: Path):
     _need("quantilica.analytics.lake")
-    core_lake = pytest.importorskip("quantilica.core.lake")
-    if not hasattr(core_lake, "materialize_view"):
-        pytest.skip("quantilica-core sem materialize_view")
+    pytest.importorskip("quantilica.core.lake")
     from tests.lake_fixtures import build_corpus
 
     return build_corpus(tmp_path)
@@ -489,21 +487,6 @@ def test_build_if_converter_older_reaches_the_engine(
     result = runner.invoke(app, _build_args(corpus, tmp_path, "--if-converter-older"))
     assert result.exit_code == 0, result.output
     assert [s["if_converter_older"] for s in seen] == [False, True]
-
-
-def test_build_if_converter_older_needs_a_newer_analytics(
-    corpus, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _need("quantilica.analytics.lake_build")
-    import quantilica.analytics.lake_build as engine
-
-    def old(input_dir, lake_dir, *, force=False):  # sem a keyword nova
-        raise AssertionError("não deveria chamar")
-
-    monkeypatch.setattr(engine, "lake_build", old)
-    result = runner.invoke(app, _build_args(corpus, tmp_path, "--if-converter-older"))
-    assert result.exit_code != 0
-    assert "mais nova do quantilica-analytics" in _plain(result.output)
 
 
 def test_build_help_lists_if_converter_older() -> None:

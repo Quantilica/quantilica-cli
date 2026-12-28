@@ -770,23 +770,6 @@ def _host_key(url: str) -> str:
     return f"{(parts.hostname or '').lower()}:{parts.port or ''}"
 
 
-_aviso_core_antigo = False
-_aviso_core_lock = threading.Lock()
-
-
-def _warn_core_sem_estado_compartilhado() -> None:
-    """Avisa uma só vez por processo (não por thread) que o core é antigo."""
-    global _aviso_core_antigo
-    with _aviso_core_lock:
-        if _aviso_core_antigo:
-            return
-        _aviso_core_antigo = True
-    logger.warning(
-        "quantilica-core sem share_host_state: os downloads paralelos não "
-        "compartilham a política por host"
-    )
-
-
 class DataRepository(StampedDataRepository):
     """Canonical data repository layout shared by Quantilica fetchers.
 
@@ -1078,15 +1061,9 @@ class FetcherApp:
         return f"quantilica install {key} --extra analysis"
 
     def _default_lake(self) -> Path:
-        """Raiz padrão do lake: ``lake_root()`` do core, se disponível.
+        """Raiz padrão do lake: ``lake_root()`` do core."""
+        from quantilica.core.lake import lake_root
 
-        ``quantilica.core.lake`` só existe a partir de versões recentes do core;
-        sem ele, cai no ``default_output`` (comportamento anterior).
-        """
-        try:
-            from quantilica.core.lake import lake_root
-        except ImportError:  # pragma: no cover - core sem o módulo lake
-            return self.default_output
         return lake_root()
 
     def _run_convert(
@@ -1746,21 +1723,12 @@ class FetcherApp:
             cap = client.retry_base_delay
             client._sleep = lambda seconds: real_sleep(min(seconds, cap))
         if base.host_policies:
-            share = getattr(client, "share_host_state", None)
-            if share is not None:
-                share(base)
-            else:  # quantilica-core anterior à política compartilhada
-                _warn_core_sem_estado_compartilhado()
+            client.share_host_state(base)
         return client
 
     @staticmethod
     def _clone_http_client(base: HttpClient) -> HttpClient:
         """Cria um ``HttpClient`` por thread com a mesma config e estado de host."""
-        extra: dict[str, Any] = {
-            attr: getattr(base, attr)
-            for attr in ("max_resumes", "jitter", "http2")
-            if hasattr(base, attr)
-        }
         client = HttpClient(
             timeout=base.timeout,
             headers=dict(base.headers),
@@ -1771,14 +1739,12 @@ class FetcherApp:
             transport=base.transport,
             limits=base.limits,
             emulate_browser=True,
-            **extra,
+            max_resumes=base.max_resumes,
+            jitter=base.jitter,
+            http2=base.http2,
         )
         if base.host_policies:
-            share = getattr(client, "share_host_state", None)
-            if share is not None:
-                share(base)
-            else:  # quantilica-core anterior à política compartilhada
-                _warn_core_sem_estado_compartilhado()
+            client.share_host_state(base)
         return client
 
     @contextlib.contextmanager

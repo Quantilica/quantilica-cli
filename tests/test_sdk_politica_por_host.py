@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
-import pytest
 from quantilica.core.http import HostPolicy, HttpClient
 
 from quantilica.cli.sdk import FetcherApp
@@ -20,11 +19,6 @@ ENTRIES = 12
 # resolução e a máquina sob carga atrasa as threads.
 INTERVALO = 0.2
 TOLERANCIA = 0.5
-
-requer_core_novo = pytest.mark.skipif(
-    not hasattr(HttpClient, "share_host_state"),
-    reason="exige o quantilica-core com share_host_state",
-)
 
 
 def make_entries(server: FakeServer, n: int = ENTRIES) -> list[dict[str, Any]]:
@@ -66,7 +60,6 @@ def run(app: FetcherApp, server: FakeServer, out: Path, n: int = ENTRIES):
     return app.download_datasets(make_entries(server, n), out, workers=WORKERS)
 
 
-@requer_core_novo
 def test_max_concurrency_e_min_interval_valem_para_todas_as_threads(tmp_path: Path):
     n = 6
     with FakeServer(body_delay=0.5) as server:
@@ -81,7 +74,6 @@ def test_max_concurrency_e_min_interval_valem_para_todas_as_threads(tmp_path: Pa
     assert min(gaps) >= TOLERANCIA * INTERVALO
 
 
-@requer_core_novo
 def test_429_pausa_todas_as_threads(tmp_path: Path):
     n = 24  # três levas de 8 threads: sobra trabalho depois do 429
     with FakeServer(body_delay=0.4) as server:
@@ -121,38 +113,9 @@ def test_sem_politica_o_paralelismo_segue_o_mesmo(tmp_path: Path):
     assert (tmp_path / "exp" / "exp-0.csv").read_bytes() == BODY
 
 
-def test_core_sem_share_host_state_cai_no_comportamento_antigo(
-    tmp_path: Path, monkeypatch
-):
-    monkeypatch.delattr(HttpClient, "share_host_state", raising=False)
-    with FakeServer(body_delay=0.05) as server:
-        app = make_app(HostPolicy(min_interval=0.0, max_concurrency=2))
-        done, total, errors = run(app, server, tmp_path)
-    assert (done, total, errors) == (ENTRIES, ENTRIES, [])
-
-
-@requer_core_novo
 def test_o_client_do_app_volta_ao_original(tmp_path: Path):
     with FakeServer(body_delay=0.0) as server:
         app = make_app(HostPolicy(min_interval=0.0, max_concurrency=2))
         original = app.client
         run(app, server, tmp_path)
     assert app.client is original
-
-
-def test_aviso_de_core_antigo_sai_uma_vez_por_processo(
-    tmp_path: Path, monkeypatch, caplog
-):
-    import logging
-
-    from quantilica.cli import sdk
-
-    monkeypatch.delattr(HttpClient, "share_host_state", raising=False)
-    monkeypatch.setattr(sdk, "_aviso_core_antigo", False)
-    with FakeServer(body_delay=0.05) as server:
-        app = make_app(HostPolicy(min_interval=0.0, max_concurrency=2))
-        with caplog.at_level(logging.WARNING):
-            run(app, server, tmp_path)
-            run(app, server, tmp_path)  # segundo download, mesmas threads novas
-    avisos = [r for r in caplog.records if "share_host_state" in r.getMessage()]
-    assert len(avisos) == 1

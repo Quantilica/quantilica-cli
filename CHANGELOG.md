@@ -15,6 +15,14 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 - **`default_client` vem de `quantilica.core.client`** (aceita `min_timeout`) e `quantilica.cli.sdk` o reexporta: o caminho de import antigo segue valendo e a configuração do cliente (cabeçalhos, tentativas, prazo, verificação TLS e as variáveis `QUANTILICA_*`) não mudou. Com um `quantilica-core` que ainda não tem `quantilica.core.client`, o cli usa uma cópia de reserva interna.
 
+### Descontinuado
+
+- **`quantilica.cli.sources.SOURCES_REGISTRY` emite `DeprecationWarning` ao ser acessado.** É o nome antigo da reserva offline de fontes; não tem substituto público e será removido numa versão futura.
+
+### Removido
+
+- **Desvios para versões do `quantilica-core` e do `quantilica-analytics` anteriores ao piso declarado.** O cli exige `quantilica-core>=0.38.0` (e o extra `lake`, `quantilica-analytics>=0.24.0`); essas versões já trazem `quantilica.core.lake`, a tabela e a legenda de variáveis de `quantilica.core.docs`, `HttpClient.share_host_state` e os parâmetros `max_resumes`, `jitter` e `http2` do `HttpClient`, e o `lake build`/`lake audit` do analytics aceita `if_converter_older`, `checks_de_colunas` e `cast_nulls_max_frac`. Saem os `hasattr`/`getattr` e os `except ImportError` que protegiam o cli de um core ou analytics mais antigo, junto com o aviso "quantilica-core sem share_host_state" e as mensagens "pede uma versão mais nova". Nada muda para quem está no piso ou acima.
+
 ## [0.37.1] - 2026-12-23
 
 ### Alterado

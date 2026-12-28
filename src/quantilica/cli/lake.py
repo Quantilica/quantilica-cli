@@ -13,7 +13,6 @@ de modo que ``--help`` funciona sem ele.
 
 from __future__ import annotations
 
-import inspect
 import logging
 import re
 from collections.abc import Iterator
@@ -584,17 +583,6 @@ def select(
         typer.echo(line)
 
 
-def _accepts(func: Any, name: str) -> bool:
-    """Se ``func`` aceita a keyword ``name`` (explícita ou por ``**kwargs``)."""
-    try:
-        params = inspect.signature(func).parameters
-    except (TypeError, ValueError):  # pragma: no cover - callables sem assinatura
-        return True
-    return name in params or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
-
-
 @app.command("build")
 def build(
     input: Annotated[
@@ -706,12 +694,6 @@ def build(
     except ImportError as exc:
         raise _missing_analytics("build", exc) from None
 
-    if if_converter_older and not _accepts(lake_build, "if_converter_older"):
-        raise _fail(
-            "--if-converter-older pede uma versão mais nova do quantilica-analytics."
-        )
-    # só vai quando pedido: um analytics mais antigo não conhece a keyword
-    extra: dict[str, Any] = {"if_converter_older": True} if if_converter_older else {}
     wanted = _split_sources(sources)
     _warn_multiple_versions(input, wanted)
     wanted_datasets = (
@@ -735,7 +717,7 @@ def build(
                 retry_errors=retry_errors,
                 check_disk=not no_disk_check,
                 prevent_sleep=not allow_sleep,
-                **extra,
+                if_converter_older=if_converter_older,
             )
     except KeyboardInterrupt:
         err_console.print(
@@ -875,14 +857,6 @@ def audit(
     except ImportError as exc:
         raise _missing_analytics("audit", exc) from None
 
-    if colunas and not _accepts(lake_audit, "checks_de_colunas"):
-        raise _fail("--colunas pede uma versão mais nova do quantilica-analytics.")
-    # só vai quando o motor conhece as keywords (um analytics antigo não as tem)
-    column_args: dict[str, Any] = (
-        {"checks_de_colunas": colunas, "cast_nulls_max_frac": cast_nulls_max_frac}
-        if _accepts(lake_audit, "checks_de_colunas")
-        else {}
-    )
     wanted = _split_sources(sources)
     known = _read_list(exceptions) if exceptions is not None else []
     try:
@@ -897,7 +871,8 @@ def audit(
                 known_exceptions=known,
                 rehash=rehash,
                 workers=workers,
-                **column_args,
+                checks_de_colunas=colunas,
+                cast_nulls_max_frac=cast_nulls_max_frac,
             )
     except KeyboardInterrupt:
         err_console.print("[yellow]Interrompido.[/yellow]")
@@ -916,12 +891,10 @@ def audit(
         raise typer.Exit(EXIT_FAILURE)
 
 
-def _lake_padrao() -> Path | None:
-    """Raiz padrão do lake (``QUANTILICA_LAKE_DIR``), se o core a resolve."""
-    try:
-        from quantilica.core.lake import lake_root
-    except ImportError:  # pragma: no cover - core sem o módulo lake
-        return None
+def _lake_padrao() -> Path:
+    """Raiz padrão do lake (``QUANTILICA_LAKE_DIR``)."""
+    from quantilica.core.lake import lake_root
+
     return lake_root()
 
 
@@ -1005,10 +978,9 @@ def propor_contrato(
     from quantilica.cli import lake_contrato
 
     raiz = lake if lake is not None else _lake_padrao()
-    if raiz is None or not raiz.is_dir():
+    if not raiz.is_dir():
         raise _fail(
-            "informe o lake com --lake (ou QUANTILICA_LAKE_DIR)"
-            + (f"; {raiz} não existe" if raiz is not None else "")
+            f"informe o lake com --lake (ou QUANTILICA_LAKE_DIR); {raiz} não existe"
         )
     if _dentro_de(out, raiz):
         raise _fail("--out não pode ficar dentro do lake: o comando só lê o lake.")

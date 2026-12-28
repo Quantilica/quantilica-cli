@@ -333,16 +333,6 @@ def variaveis(
     da seção; sem a opção, um bloco de legenda já existente não é tocado.
     """
     docs = _import_docs()
-    if not hasattr(docs, "gerar_tabela_variaveis"):
-        raise _fail(
-            "este quantilica-core não traz a tabela Variáveis derivada do contrato; "
-            "atualize o quantilica-core."
-        )
-    if legenda and not hasattr(docs, "gerar_legenda_variaveis"):
-        raise _fail(
-            "este quantilica-core não gera a legenda da seção Variáveis; "
-            "atualize o quantilica-core."
-        )
     try:
         contratos = docs.contratos_do_repositorio(repo_dir)
     except (docs.DocFormatError, ValueError) as exc:

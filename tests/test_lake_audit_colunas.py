@@ -23,9 +23,7 @@ runner = CliRunner()
 
 @pytest.fixture
 def corpus(tmp_path: Path):
-    core_lake = pytest.importorskip("quantilica.core.lake")
-    if not hasattr(core_lake, "materialize_view"):
-        pytest.skip("quantilica-core sem materialize_view")
+    pytest.importorskip("quantilica.core.lake")
     from tests.lake_fixtures import build_corpus
 
     return build_corpus(tmp_path)
@@ -143,43 +141,6 @@ def test_opcoes_de_colunas_chegam_ao_motor(
     _audit(corpus.lake, "--colunas", "--cast-nulls-max-frac", "0.05")
     assert vistos["checks_de_colunas"] is True
     assert vistos["cast_nulls_max_frac"] == 0.05
-
-
-def test_motor_antigo_sem_colunas_pede_atualizacao(
-    corpus, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    motor = sys.modules["quantilica.analytics.lake_audit"]
-    real = motor.lake_audit
-
-    def antigo(
-        lake_dir,
-        *,
-        input_dir=None,
-        ledger=None,
-        sources=None,
-        readers=True,
-        integrity=True,
-        known_exceptions=(),
-        rehash=False,
-        workers=None,
-    ):
-        return real(
-            lake_dir,
-            input_dir=input_dir,
-            ledger=ledger,
-            sources=sources,
-            readers=readers,
-            integrity=integrity,
-            known_exceptions=known_exceptions,
-            rehash=rehash,
-            workers=workers,
-        )
-
-    monkeypatch.setattr(motor, "lake_audit", antigo)
-    ok = _audit(corpus.lake)
-    assert ok.exit_code == 0, ok.output
-    pedido = _audit(corpus.lake, "--colunas")
-    assert pedido.exit_code != 0
 
 
 def test_cast_nulls_fora_do_intervalo_e_erro_de_uso(corpus) -> None:
