@@ -123,14 +123,6 @@ def _files_to_link(root: Path) -> list[str]:
     return rels
 
 
-def _current_data_files(rels: list[str]) -> list[str]:
-    """Os arquivos de dados (sem manifestos) que ``select_current`` escolheria."""
-    from quantilica.core.lake import select_current
-    from quantilica.core.manifests import MANIFEST_SIDECAR_SUFFIX
-
-    return [r for r in select_current(rels) if not r.endswith(MANIFEST_SIDECAR_SUFFIX)]
-
-
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 _NAME_STAMP = re.compile(r"@(\d{8})(?:T(\d{6}))?")
 _RESOURCE_UUID = re.compile(

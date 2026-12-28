@@ -542,10 +542,6 @@ def _lista_curta(valores: Iterable[str], limite: int = 3) -> str:
     return ", ".join(repr(v)[:40] for v in amostra)
 
 
-def _ano_so_digitos(cont: Counter[str]) -> bool:
-    return all(v.isdigit() for v in cont)
-
-
 def _inferir_bool(cont: Counter[str]) -> _Inferencia | None:
     dominio = {_ascii_minusculo(v): v for v in cont}
     chaves = set(dominio)

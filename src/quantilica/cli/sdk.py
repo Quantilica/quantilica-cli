@@ -239,16 +239,6 @@ class SyncPlan:
         )
 
 
-def _two_digits(value: Any) -> str:
-    """Format a month/semester as two digits, accepting ``int`` or numeric ``str``.
-
-    Catalogs built from filename regexes (e.g. PDET) carry the month as the
-    captured string (``"03"``), while others use ``int``; ``f"{x:02d}"`` only
-    works for the latter.
-    """
-    return f"{int(value):02d}"
-
-
 def _partition_label(entry: dict[str, Any]) -> str | None:
     """Human-readable partition label for a dataset entry."""
     return format_partition_token(entry)
