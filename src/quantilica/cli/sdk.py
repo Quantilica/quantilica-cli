@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import email.utils
+import functools
 import inspect
 import json
 import os
@@ -931,6 +932,19 @@ class FetcherApp:
     # nada declara ``"coleta"`` e o sidecar registra o motivo da ausência de
     # data. Também pode ser passado no construtor (``default_modified_source``).
     default_modified_source: str | None = None
+
+    # Carimbo do nome pelo arquivo baixado. Desligado (padrão), o nome do bruto
+    # leva a data da consulta (HEAD do ``check`` ou do plano) feita ANTES do
+    # download: se a fonte regrava o arquivo entre a consulta e o GET, o conteúdo
+    # novo ganha o nome da edição velha e, se o nome já existia, a sobrescreve.
+    # Ligado, o ``Last-Modified`` da resposta do GET decide o nome (a mesma
+    # convenção de data do ``path_builder``) e um bruto existente nunca é
+    # sobrescrito com conteúdo diferente: a edição nova vai ao lado, com carimbo
+    # de hora (``@AAAAMMDDTHHMMSS``). Só vale com um cliente que aceita
+    # ``target_for_last_modified`` (``HttpClient`` do core com o parâmetro); com
+    # outro (``FtpClient``, core anterior) é ignorado sem erro. O fetcher liga
+    # com ``stamp_from_response = True`` na subclasse.
+    stamp_from_response: bool = False
 
     def __init__(
         self,
@@ -1934,8 +1948,14 @@ class FetcherApp:
         source_modified: dt.datetime | None = None,
         modified_source: str | None = None,
         expected_size: int | None = None,
+        target_for_last_modified: Callable[[dt.datetime], Path] | None = None,
     ) -> Path:
         """Baixa ``url`` em ``output`` com o ``download_with_manifest`` do cliente.
+
+        ``target_for_last_modified`` (só com ``stamp_from_response``) recalcula o
+        destino pelo ``Last-Modified`` da resposta do GET e protege o bruto
+        existente de ser sobrescrito (ver o do cliente HTTP do core). Só é
+        repassado se o cliente aceita o parâmetro; o caminho devolvido é o final.
 
         ``expected_size`` é o tamanho em bytes que o catálogo conhece do
         arquivo (``entry["remote_size"]``, ver :func:`_catalog_size`). Vai ao
@@ -2018,6 +2038,10 @@ class FetcherApp:
             and self._client_accepts("expected_size")
         ):
             extra["expected_size"] = int(expected_size)
+        if target_for_last_modified is not None and self._client_accepts(
+            "target_for_last_modified"
+        ):
+            extra["target_for_last_modified"] = target_for_last_modified
         return self.client.download_with_manifest(
             url,
             output,
@@ -2110,6 +2134,54 @@ class FetcherApp:
         """
         return None
 
+    def _entry_output(
+        self,
+        output_dir: Path,
+        entry: dict[str, Any],
+        url: str,
+        last_modified: dt.date | None,
+    ) -> Path:
+        """O destino de ``entry`` baixada de ``url`` com o carimbo ``last_modified``.
+
+        É o ``path_builder`` da entrada; numa URL de reserva (``fallback_urls``)
+        com outra extensão, o nome leva a extensão dela.
+        """
+        output = self.path_builder(output_dir, entry, last_modified)
+        # Use original ext for output filename but override if url has different one
+        if url != entry["url"]:
+            actual_ext = url.split(".")[-1]
+            if "ext" in entry and output.name.endswith(f".{entry['ext']}"):
+                new_name = output.name[: -(len(entry["ext"]) + 1)] + f".{actual_ext}"
+                output = output.with_name(new_name)
+        return output
+
+    def _stamped_output(
+        self,
+        output_dir: Path,
+        entry: dict[str, Any],
+        url: str,
+        modified: dt.datetime,
+    ) -> Path:
+        """O destino pelo ``Last-Modified`` do GET (``stamp_from_response``).
+
+        A mesma convenção do nome calculado pela consulta: o dia de
+        ``modified``, que o core entrega no fuso em que o servidor escreveu a
+        data (``_parse_head_date`` lê o dia do mesmo modo), então HEAD e GET que
+        concordam dão exatamente o nome de sempre.
+        """
+        return self._entry_output(output_dir, entry, url, modified.date())
+
+    def _file_accepts(self, kwarg: str) -> bool:
+        """Tell whether ``_download_file`` (possibly overridden) takes ``kwarg``."""
+        try:
+            params = inspect.signature(self._download_file).parameters
+        except (ValueError, TypeError):
+            return False
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg
+            for p in params.values()
+        )
+
     def download_entry(
         self,
         entry: dict[str, Any],
@@ -2157,16 +2229,7 @@ class FetcherApp:
                     last_modified: dt.date | None = plan_dates[url]
                 else:
                     last_modified = self._safe_head_date(url)
-                output = self.path_builder(output_dir, entry, last_modified)
-
-                # Use original ext for output filename but override if url has different one
-                if url != entry["url"]:
-                    actual_ext = url.split(".")[-1]
-                    if "ext" in entry and output.name.endswith(f".{entry['ext']}"):
-                        new_name = (
-                            output.name[: -(len(entry["ext"]) + 1)] + f".{actual_ext}"
-                        )
-                        output = output.with_name(new_name)
+                output = self._entry_output(output_dir, entry, url, last_modified)
 
                 if dry_run:
                     return output
@@ -2211,6 +2274,12 @@ class FetcherApp:
                             dl_kwargs["expected_format"] = str(entry_format)
                     except (ValueError, TypeError):
                         dl_kwargs["expected_format"] = str(entry_format)
+                if self.stamp_from_response and self._file_accepts(
+                    "target_for_last_modified"
+                ):
+                    dl_kwargs["target_for_last_modified"] = functools.partial(
+                        self._stamped_output, output_dir, entry, url
+                    )
                 return self._download_file(url, output, **dl_kwargs)
             except HttpStatusError as exc:
                 if exc.status_code == 404:
@@ -2520,6 +2589,8 @@ class FetcherApp:
             size = None
         last_modified = _parse_head_date(head.headers.get("Last-Modified"))
         local = self.path_builder(output_dir, entry, last_modified)
+        if self.stamp_from_response:
+            local = self._stamped_edition(local, head, entry)
         sidecar = manifest_sidecar_path(local)
         exists = local.exists() or sidecar.exists()
         if fallback_get and _head_without_validators(head):
@@ -2573,6 +2644,35 @@ class FetcherApp:
                 "header" if head.headers.get("Last-Modified") else None
             ),
         )
+
+    def _stamped_edition(self, local: Path, head: Any, entry: dict[str, Any]) -> Path:
+        """Com ``stamp_from_response``: a segunda edição do dia, se já baixada.
+
+        Quando o nome do dia (``local``) guarda outra edição e o arquivo mais
+        recente da fonte foi gravado ao lado, com carimbo de hora, devolve esse
+        irmão (o ``sync`` não baixa de novo o que já está em dia). Em qualquer
+        outro caso devolve ``local``. Sem ``Last-Modified`` no HEAD, ou com um
+        core que não conhece o carimbo de hora, devolve ``local``.
+        """
+        modified = _parse_head_datetime(head.headers.get("Last-Modified"))
+        if modified is None:
+            return local
+        try:
+            from quantilica.core.lake import timed_version_path
+        except ImportError:  # core anterior ao carimbo pelo download
+            return local
+        size = _catalog_size(entry)
+        if local.exists() and not is_remote_more_recent(
+            head, local, expected_size=size
+        ):
+            return local
+        sibling = timed_version_path(local, modified)
+        if sibling == local:
+            return local
+        has_sibling = sibling.exists() or manifest_sidecar_path(sibling).exists()
+        if has_sibling and not is_remote_more_recent(head, sibling, expected_size=size):
+            return sibling
+        return local
 
     def entry_from_plan(self, data: dict[str, Any]) -> dict[str, Any]:
         """Restaura uma entry desserializada de um :class:`CheckPlan`.

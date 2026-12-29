@@ -126,6 +126,22 @@ O `sync` (e o `check`) do `FetcherApp` não aceita em silêncio um catálogo que
   `sync --from-plan` acusar a fonte fora do ar, o plano precisa chegar a ele com o item
   `download`: um reclassificador de plano que troca `download` por `skip-up-to-date` pela idade da
   cópia local deve manter o item quando o motivo começa com `metadata-unavailable`.
+- **Carimbo pelo arquivo baixado (`stamp_from_response`).** O bruto é gravado como
+  `<nome>@<AAAAMMDD>`, com a data de modificação do arquivo na fonte. Por padrão essa data vem do
+  HEAD feito antes do download (o do `check`, o do plano ou o do `sync`); se a fonte regrava o
+  arquivo entre o HEAD e o GET, o conteúdo da edição nova é gravado com o nome da velha e, se o
+  nome já existia, a sobrescreve. Com `stamp_from_response = True` na subclasse de `FetcherApp`
+  (desligado por padrão: nomes, requisições e saída das demais fontes não mudam), o
+  `Last-Modified` da resposta do GET decide o nome, com a mesma convenção de data do
+  `path_builder` (o dia do cabeçalho; quando HEAD e GET concordam o nome é o de sempre), e um bruto
+  existente nunca é sobrescrito com conteúdo diferente: a edição nova vai ao lado, com carimbo de
+  hora (`@AAAAMMDDTHHMMSS`); com o mesmo conteúdo nada é regravado. Vale para o `sync` direto e
+  para o `sync --from-plan`; `baixados`, o resumo e `download_skip_reason` recebem o caminho
+  final. O `check` reconhece a edição que já está ao lado e não manda baixá-la de novo. Só tem
+  efeito com um cliente cujo `download_with_manifest` aceita `target_for_last_modified` (o
+  `HttpClient` do `quantilica-core` que o traz); com `FtpClient`, com um core anterior ou com um
+  `_download_file` sobrescrito que não aceita o parâmetro, a opção é ignorada sem erro. Não cobre a
+  sonda por `Range` do `check` (fonte que recusa HEAD) nem o cliente assíncrono.
 - **`pipeline`** chama o `sync` que o `typer` resolve pelo nome (o último registrado), só com os
   argumentos que ele declara: `groups` (ou o único argumento variádico do `sync`), `-o/--output`,
   `--dry-run`, `--workers`, `--verbose` e `--summary-json`. Um `sync` próprio que não aceita
