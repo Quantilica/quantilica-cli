@@ -442,3 +442,68 @@ def test_check_de_arquivo_em_dia_nao_muda_com_a_opcao(
     item = plano.items[0]
     assert (item.action, item.reason) == ("skip-up-to-date", "local-fresh")
     assert item.local_path == str(tmp_path / "exp" / "inf-diario@20261222.csv")
+
+
+# --------------------------------------------------------------------------
+# check: a opção decide, e o que já está no disco não manda baixar
+# --------------------------------------------------------------------------
+
+
+def _com_last_modified(caminho: Path, iso: str) -> None:
+    sidecar = caminho.with_name(f"{caminho.name}.manifest.json")
+    corpo = json.loads(sidecar.read_text(encoding="utf-8"))
+    corpo["source_meta"] = {"last_modified": iso, "modified_source": "header"}
+    sidecar.write_text(json.dumps(corpo), encoding="utf-8")
+
+
+def _marcar(caminho: Path, quando: str) -> None:
+    ts = dt.datetime.strptime(quando, "%a, %d %b %Y %H:%M:%S GMT")
+    epoca = ts.replace(tzinfo=dt.UTC).timestamp()
+    os.utime(caminho, (epoca, epoca))
+
+
+@pytest.mark.parametrize(
+    ("ligado", "acao"), [(False, "download"), (True, "skip-up-to-date")]
+)
+def test_check_so_reconhece_a_edicao_ao_lado_com_a_opcao_ligada(
+    tmp_path: Path, ligado: bool, acao: str
+) -> None:
+    """Mesmo disco, mesma fonte: a opção é o que separa "baixar" de "em dia"."""
+    edicao_antiga(tmp_path, "inf-diario@20261222.csv", quando=D)
+    lado = edicao_antiga(
+        tmp_path, "inf-diario@20261222T151000.csv", dado=NOVA, quando=D_TARDE
+    )
+    _marcar(lado, D_TARDE)
+    with servidor(head=D_TARDE, get=D_TARDE) as server:
+        app, _ = montar(server, ligado=ligado)
+        plano = _plano(app, tmp_path, tmp_path / "plano.json")
+    (item,) = plano.items
+    assert item.action == acao
+    if ligado:
+        assert item.local_path == str(lado)
+
+
+@pytest.mark.parametrize(
+    ("ligado", "acao"), [(False, "download"), (True, "skip-up-to-date")]
+)
+def test_check_com_a_fonte_defasada_nao_manda_baixar_edicao_mais_velha(
+    tmp_path: Path, ligado: bool, acao: str
+) -> None:
+    ocupante = edicao_antiga(
+        tmp_path, "inf-diario@20261222.csv", dado=NOVA, quando=D_TARDE
+    )
+    _marcar(ocupante, D_TARDE)
+    _com_last_modified(ocupante, "2026-12-22T15:10:00Z")
+    with servidor(head=D, get=D) as server:  # a réplica fala da edição de 03:54
+        server.body = ANTIGA
+        app, _ = montar(server, ligado=ligado)
+        plano = _plano(app, tmp_path, tmp_path / "plano.json")
+        (item,) = plano.items
+        assert item.action == acao
+        if ligado:
+            assert item.reason == "local-newer"
+            gets = server.count("GET")
+            result = _invocar(app, "sync", "exp", "-o", str(tmp_path))
+            assert result.exit_code == 0, result.output
+            assert server.count("GET") == gets
+            assert ocupante.read_bytes() == NOVA

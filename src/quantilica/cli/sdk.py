@@ -2589,8 +2589,9 @@ class FetcherApp:
             size = None
         last_modified = _parse_head_date(head.headers.get("Last-Modified"))
         local = self.path_builder(output_dir, entry, last_modified)
+        local_newer = False
         if self.stamp_from_response:
-            local = self._stamped_edition(local, head, entry)
+            local, local_newer = self._stamped_edition(local, head, entry)
         sidecar = manifest_sidecar_path(local)
         exists = local.exists() or sidecar.exists()
         if fallback_get and _head_without_validators(head):
@@ -2617,7 +2618,9 @@ class FetcherApp:
         # O tamanho do catálogo só conta se o HEAD não declara tamanho nenhum
         # (``Content-Length`` ou ``ETag`` com tamanho) e só dá por defasado o
         # arquivo local MENOR que ele (cópia truncada).
-        if exists and not is_remote_more_recent(
+        if local_newer:
+            action, reason = "skip-up-to-date", "local-newer"
+        elif exists and not is_remote_more_recent(
             head, local, expected_size=_catalog_size(entry)
         ):
             if local.exists():
@@ -2645,34 +2648,41 @@ class FetcherApp:
             ),
         )
 
-    def _stamped_edition(self, local: Path, head: Any, entry: dict[str, Any]) -> Path:
-        """Com ``stamp_from_response``: a segunda edição do dia, se já baixada.
+    def _stamped_edition(
+        self, local: Path, head: Any, entry: dict[str, Any]
+    ) -> tuple[Path, bool]:
+        """Com ``stamp_from_response``: a edição do dia que já está em dia, se houver.
 
-        Quando o nome do dia (``local``) guarda outra edição e o arquivo mais
-        recente da fonte foi gravado ao lado, com carimbo de hora, devolve esse
-        irmão (o ``sync`` não baixa de novo o que já está em dia). Em qualquer
-        outro caso devolve ``local``. Sem ``Last-Modified`` no HEAD, ou com um
-        core que não conhece o carimbo de hora, devolve ``local``.
+        Devolve ``(caminho, local_mais_novo)``. Olha, como o download do core, o nome
+        do dia (``local``), o irmão com a hora do ``Last-Modified`` do HEAD (onde
+        vai a segunda edição do mesmo dia) e a versão mais alta do dia, e devolve a
+        primeira em dia (o ``sync`` não baixa de novo o que já está no disco).
+        ``local_mais_novo`` diz que o HEAD fala de uma edição mais velha que a mais
+        alta do dia (réplica defasada): nada a baixar. Em qualquer outro caso
+        devolve ``(local, False)``, também sem ``Last-Modified`` no HEAD ou com um
+        core que não conhece o carimbo de hora.
         """
         modified = _parse_head_datetime(head.headers.get("Last-Modified"))
         if modified is None:
-            return local
+            return local, False
         try:
+            from quantilica.core.http_stamp import day_versions, family_of, stale_top
             from quantilica.core.lake import timed_version_path
         except ImportError:  # core anterior ao carimbo pelo download
-            return local
+            return local, False
         size = _catalog_size(entry)
-        if local.exists() and not is_remote_more_recent(
-            head, local, expected_size=size
-        ):
-            return local
-        sibling = timed_version_path(local, modified)
-        if sibling == local:
-            return local
-        has_sibling = sibling.exists() or manifest_sidecar_path(sibling).exists()
-        if has_sibling and not is_remote_more_recent(head, sibling, expected_size=size):
-            return sibling
-        return local
+        versions = day_versions(local, family_of(local))
+        candidates = [local, timed_version_path(local, modified), *versions[-1:]]
+        for candidate in dict.fromkeys(candidates):
+            present = candidate.exists() or manifest_sidecar_path(candidate).exists()
+            if present and not is_remote_more_recent(
+                head, candidate, expected_size=size
+            ):
+                return candidate, False
+        top = stale_top(local, modified)
+        if top is not None:
+            return top, True
+        return local, False
 
     def entry_from_plan(self, data: dict[str, Any]) -> dict[str, Any]:
         """Restaura uma entry desserializada de um :class:`CheckPlan`.

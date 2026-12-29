@@ -137,7 +137,7 @@ O `sync` (e o `check`) do `FetcherApp` não aceita em silêncio um catálogo que
   existente nunca é sobrescrito com conteúdo diferente: a edição nova vai ao lado, com carimbo de
   hora (`@AAAAMMDDTHHMMSS`); com o mesmo conteúdo nada é regravado. Vale para o `sync` direto e
   para o `sync --from-plan`; `baixados`, o resumo e `download_skip_reason` recebem o caminho
-  final. O `check` reconhece a edição que já está ao lado e não manda baixá-la de novo. Só tem
+  final. O `check` reconhece a edição que já está ao lado, a versão mais alta do dia e a réplica defasada (HEAD com data anterior à da edição do disco: `skip-up-to-date`, motivo `local-newer`) e não manda baixá-las de novo. As regras de proteção do bruto (nada é sobrescrito sem prova de corrupção, edição velha de réplica defasada não é gravada, terceiro conteúdo com o mesmo `Last-Modified` falha com os dois arquivos na mensagem) vêm do `quantilica-core`. Só tem
   efeito com um cliente cujo `download_with_manifest` aceita `target_for_last_modified` (o
   `HttpClient` do `quantilica-core` que o traz); com `FtpClient`, com um core anterior ou com um
   `_download_file` sobrescrito que não aceita o parâmetro, a opção é ignorada sem erro. Não cobre a
