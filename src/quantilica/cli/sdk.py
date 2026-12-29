@@ -2681,6 +2681,14 @@ class FetcherApp:
                 return candidate, False
         top = stale_top(local, modified)
         if top is not None:
+            logger.warning(
+                "[check] %s: %s é mais novo que a fonte (Last-Modified %s); nada a "
+                "baixar. Se a fonte republicou de fato uma edição mais velha, ela "
+                "não é guardada.",
+                entry.get("id", "unknown"),
+                top.name,
+                head.headers.get("Last-Modified"),
+            )
             return top, True
         return local, False
 

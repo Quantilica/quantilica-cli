@@ -507,3 +507,55 @@ def test_check_com_a_fonte_defasada_nao_manda_baixar_edicao_mais_velha(
             assert result.exit_code == 0, result.output
             assert server.count("GET") == gets
             assert ocupante.read_bytes() == NOVA
+
+
+@pytest.mark.parametrize(
+    ("ligado", "acao"), [(False, "download"), (True, "skip-up-to-date")]
+)
+def test_check_reconhece_a_versao_mais_alta_do_dia_tocada_pela_fonte(
+    tmp_path: Path, ligado: bool, acao: str
+) -> None:
+    """A fonte só tocou no arquivo (mesmo conteúdo, data nova às 18:00): a versão mais
+    alta do dia, que não leva essa hora no nome, vale."""
+    noite = "Tue, 22 Dec 2026 18:00:00 GMT"
+    edicao_antiga(tmp_path, "inf-diario@20261222.csv", quando=D)
+    topo = edicao_antiga(
+        tmp_path, "inf-diario@20261222T151000.csv", dado=NOVA, quando=D_TARDE
+    )
+    _marcar(topo, noite)
+    with servidor(head=noite, get=noite) as server:
+        app, _ = montar(server, ligado=ligado)
+        plano = _plano(app, tmp_path, tmp_path / "plano.json")
+    (item,) = plano.items
+    assert item.action == acao
+    if ligado:
+        assert item.local_path == str(topo)
+
+
+def test_check_com_a_fonte_defasada_avisa_com_os_nomes(tmp_path: Path) -> None:
+    import logging
+
+    import quantilica.cli.sdk as sdk_mod
+
+    avisos: list[str] = []
+
+    class Coletor(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                avisos.append(record.getMessage())
+
+    coletor = Coletor()
+    sdk_mod.logger.addHandler(coletor)
+    try:
+        ocupante = edicao_antiga(
+            tmp_path, "inf-diario@20261222.csv", dado=NOVA, quando=D_TARDE
+        )
+        _marcar(ocupante, D_TARDE)
+        _com_last_modified(ocupante, "2026-12-22T15:10:00Z")
+        with servidor(head=D, get=D) as server:
+            server.body = ANTIGA
+            app, _ = montar(server, ligado=True)
+            _plano(app, tmp_path, tmp_path / "plano.json")
+    finally:
+        sdk_mod.logger.removeHandler(coletor)
+    assert any("inf-diario@20261222.csv" in a and D in a for a in avisos)
