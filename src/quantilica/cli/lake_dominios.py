@@ -77,7 +77,7 @@ def _leitura(arquivos: Sequence[Path]) -> str:
 
 def _conexao() -> Any:
     try:
-        import duckdb
+        import duckdb  # pyright: ignore[reportMissingImports]
     except ImportError as exc:  # pragma: no cover - o extra lake traz o duckdb
         raise DominioErro(f"requer o duckdb ({exc})") from None
     return duckdb.connect(":memory:")
