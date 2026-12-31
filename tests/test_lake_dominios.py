@@ -637,3 +637,61 @@ dominio = "sim-do/sexo"
     assert len(achados) == 1
     assert "esquema de domínio" in achados[0]["message"]
     assert "tipo_tabela" in achados[0]["message"] or "rotulo" in achados[0]["message"]
+
+
+def _com_dominio(lake: Path, linhas: list[tuple], coluna: str, tabela: str) -> None:
+    """Acrescenta linhas a ``dominio-x`` e liga ``coluna`` a ``tabela``."""
+    alvo = lake / "fonte" / "dominio-x" / "dominio-x.parquet"
+    pl.concat([pl.read_parquet(alvo), _dominio(linhas)]).write_parquet(alvo)
+    alvo = lake / "fonte" / "dominio-colunas" / "dominio-colunas.parquet"
+    df = pl.read_parquet(alvo)
+    nova = df.head(1).with_columns(
+        pl.lit(coluna).alias("coluna"), pl.lit(tabela).alias("dominio_tabela")
+    )
+    pl.concat([df.filter(pl.col("coluna") != coluna), nova]).write_parquet(alvo)
+
+
+def test_tabela_encerrada_usa_a_ultima_vigencia_com_aviso(
+    lake: Path, tmp_path: Path
+) -> None:
+    fins = date(2005, 12, 31), date(2010, 12, 31)
+    _com_dominio(
+        lake,
+        [
+            ("sx", "rotulo", "1", "Masc (primeira)", None, fins[0]),
+            ("sx", "rotulo", "1", "Masc (última)", date(2006, 1, 1), fins[1]),
+        ],
+        "sexo",
+        "sx",
+    )
+    destino = tmp_path / "s.parquet"
+    r = _rotular(lake, "-c", "sexo", "--tudo", "-o", str(destino))
+    assert r.exit_code == 0, r.output
+    df = _ler(destino).filter(pl.col("sexo") == "1")
+    assert set(df["sexo_rotulo"]) == {"Masc (última)"}
+    assert "2010-12-31" in " ".join(r.output.split())
+    # com a data da linha, a data nula também usa a última; as outras, a sua
+    r = _rotular(
+        lake, "-c", "sexo", "--data-da-linha", "dt", "--tudo", "-o", str(destino)
+    )
+    assert r.exit_code == 0, r.output
+    df = _ler(destino).filter((pl.col("sexo") == "1") & (pl.col("dt") == "2005-06-01"))
+    assert set(df["sexo_rotulo"]) == {"Masc (primeira)"}
+
+
+def test_coluna_de_data_casa_com_codigo_de_periodo(lake: Path, tmp_path: Path) -> None:
+    for arq in (lake / "fonte" / "sim-do").rglob("*.parquet"):
+        df = pl.read_parquet(arq)
+        df.with_columns(pl.col("dt").str.to_date()).write_parquet(arq)
+    _com_dominio(
+        lake,
+        [("per", "rotulo", "200506", "Jun/2005", None, None)],
+        "dt",
+        "per",
+    )
+    destino = tmp_path / "s.parquet"
+    r = _rotular(lake, "-c", "dt", "--tudo", "-o", str(destino))
+    assert r.exit_code == 0, r.output
+    df = _ler(destino)
+    assert set(df.filter(pl.col("dt") == date(2005, 6, 1))["dt_rotulo"]) == {"Jun/2005"}
+    assert df.filter(pl.col("dt") == date(2020, 1, 1))["dt_rotulo"].null_count() > 0

@@ -126,6 +126,7 @@ class Rotulagem:
     colunas_rotulo: list[str]
     sem_rotulo_sql: str
     colunas_saida: list[str] = field(default_factory=list)
+    avisos: list[str] = field(default_factory=list)
 
 
 def ler_vinculos(lake: Path, fonte: str, dataset: str) -> list[Vinculo]:
@@ -173,9 +174,30 @@ def ler_vinculos(lake: Path, fonte: str, dataset: str) -> list[Vinculo]:
     ]
 
 
-def _filtro_vigencia(referencia: date | None) -> str:
-    if referencia is None:
+def _fim_corrente(arquivos: Sequence[Path], tabela: str) -> date | None:
+    """Fim da vigência mais recente de uma tabela encerrada; ``None`` se há vigente."""
+    con = _conexao()
+    try:
+        linha = con.execute(
+            "SELECT count(*) FILTER (WHERE data_fim_vigencia IS NULL), "
+            f"max(data_fim_vigencia) FROM {_leitura(arquivos)} "
+            f"WHERE tabela = {_lit(tabela)}"
+        ).fetchone()
+    finally:
+        con.close()
+    return linha[1] if linha and not linha[0] else None
+
+
+def _sem_referencia(fim: date | None) -> str:
+    """Filtro das linhas correntes: sem fim ou, na tabela encerrada, as do último."""
+    if fim is None:
         return "data_fim_vigencia IS NULL"
+    return f"data_fim_vigencia = DATE {_lit(fim.isoformat())}"
+
+
+def _filtro_vigencia(referencia: date | None, fim: date | None = None) -> str:
+    if referencia is None:
+        return _sem_referencia(fim)
     d = f"DATE {_lit(referencia.isoformat())}"
     return (
         f"(data_inicio_vigencia IS NULL OR data_inicio_vigencia <= {d}) "
@@ -183,11 +205,11 @@ def _filtro_vigencia(referencia: date | None) -> str:
     )
 
 
-def _vigencia_da_linha(coluna: str) -> str:
+def _vigencia_da_linha(coluna: str, fim: date | None = None) -> str:
     """Vigência pela data da coluna ``coluna`` da linha de dados (alias ``d``)."""
     dt = f"TRY_CAST(d.{_ident(coluna)} AS DATE)"
     return (
-        f"CASE WHEN {dt} IS NULL THEN data_fim_vigencia IS NULL ELSE "
+        f"CASE WHEN {dt} IS NULL THEN {_sem_referencia(fim)} ELSE "
         f"(data_inicio_vigencia IS NULL OR data_inicio_vigencia <= {dt}) "
         f"AND (data_fim_vigencia IS NULL OR data_fim_vigencia >= {dt}) END"
     )
@@ -198,6 +220,7 @@ def _subconsulta_dominio(
     v: Vinculo,
     referencia: date | None,
     niveis: int | None,
+    fim: date | None = None,
 ) -> str:
     """Um rótulo por código: o do maior ``nivel`` entre as linhas vigentes.
 
@@ -215,7 +238,8 @@ def _subconsulta_dominio(
         "PARTITION BY trim(codigo), coalesce(nivel, 0) "
         "ORDER BY data_inicio_vigencia DESC NULLS LAST, sequencia NULLS LAST"
         f") AS _n FROM {_leitura(arquivos)} "
-        f"WHERE tabela = {_lit(v.dominio_tabela)} AND {_filtro_vigencia(referencia)}"
+        f"WHERE tabela = {_lit(v.dominio_tabela)} "
+        f"AND {_filtro_vigencia(referencia, fim)}"
         ") WHERE _n = 1 GROUP BY codigo"
     )
 
@@ -226,13 +250,14 @@ def _rotulo_da_linha(
     codigo: str,
     coluna_data: str,
     nivel: int | None,
+    fim: date | None = None,
 ) -> str:
     """Rótulo por subconsulta correlacionada (vigência pela data da linha)."""
     onde_nivel = f"AND coalesce(nivel, 0) = {nivel} " if nivel is not None else ""
     return (
         f"(SELECT rotulo FROM {_leitura(arquivos)} "
         f"WHERE tabela = {_lit(v.dominio_tabela)} AND trim(codigo) = {codigo} "
-        f"{onde_nivel}AND {_vigencia_da_linha(coluna_data)} "
+        f"{onde_nivel}AND {_vigencia_da_linha(coluna_data, fim)} "
         "ORDER BY coalesce(nivel, 0) DESC, data_inicio_vigencia DESC NULLS LAST, "
         "sequencia NULLS LAST LIMIT 1)"
     )
@@ -379,13 +404,30 @@ def _escolher_vinculos(
     return vinculos
 
 
-def _expressao_codigo(v: Vinculo, arquivos: Sequence[Path], alias: str) -> str:
+#: Formato do código de período pelo comprimento, para casar com coluna de data.
+_FORMATO_PERIODO = {4: "%Y", 6: "%Y%m", 8: "%Y%m%d"}
+
+
+def _expressao_codigo(
+    v: Vinculo, arquivos: Sequence[Path], alias: str, tipo: str = "VARCHAR"
+) -> str:
     """Código da linha: a coluna inteira ou a parte ``posicao``/``tamanho``.
+
+    Coluna de data (``tipo`` do DuckDB) vira o período como a tabela o escreve
+    (``202208``), pelo comprimento do ``codigo``; com ``posicao``, ``AAAAMMDD``.
 
     Com ``posicao`` e sem ``tamanho``, o tamanho é o comprimento máximo do
     ``codigo`` da tabela de domínio (e não "até o fim do valor").
     """
     valor = f"CAST({alias}.{_ident(v.coluna)} AS VARCHAR)"
+    if tipo == "DATE" or tipo.startswith("TIMESTAMP"):
+        largura = 8
+        if v.posicao is None and v.tamanho is None:
+            largura = _consulta_escalar(
+                arquivos, v.dominio_tabela, "max(length(trim(codigo)))"
+            )
+        if (formato := _FORMATO_PERIODO.get(largura or 0)) is not None:
+            valor = f"strftime({alias}.{_ident(v.coluna)}, {_lit(formato)})"
     if v.posicao is None and v.tamanho is None:
         return f"trim({valor})"
     tamanho = v.tamanho
@@ -431,10 +473,11 @@ def preparar(  # noqa: PLR0913
         )
     con = _conexao()
     try:
-        esquema = [
-            r[0]
+        tipos = {
+            r[0]: str(r[1])
             for r in con.execute(f"DESCRIBE SELECT * FROM {_leitura(dados)}").fetchall()
-        ]
+        }
+        esquema = list(tipos)
     finally:
         con.close()
     if data_da_linha is not None and data_da_linha not in esquema:
@@ -444,6 +487,16 @@ def preparar(  # noqa: PLR0913
     vinculos = _escolher_vinculos(vinculos, esquema, colunas, agrupamentos, dataset)
     # esquema, tabela e arquivos de cada domínio, antes de montar qualquer SQL
     arquivos_de = [_arquivos_do_dominio(lake, fonte, v) for v in vinculos]
+    fins = [
+        _fim_corrente(a, v.dominio_tabela) if referencia is None else None
+        for v, a in zip(vinculos, arquivos_de, strict=True)
+    ]
+    avisos = [
+        f"{v.dominio_dataset}/{v.dominio_tabela} não tem linhas vigentes: vale a "
+        f"última vigência, até {fim.isoformat()}"
+        for v, fim in zip(vinculos, fins, strict=True)
+        if fim is not None
+    ]
     maximos = [
         (_consulta_escalar(a, v.dominio_tabela, "max(coalesce(nivel, 0))") or 0)
         if niveis
@@ -474,13 +527,12 @@ def preparar(  # noqa: PLR0913
     juncoes: list[str] = []
     expressoes: dict[int, list[tuple[str, str]]] = {}  # i -> [(nome, expressão)]
     for i, v in enumerate(vinculos):
-        codigo = _expressao_codigo(v, arquivos_de[i], "d")
+        codigo = _expressao_codigo(v, arquivos_de[i], "d", tipos[v.coluna])
         m = maximos[i]
+        fim = fins[i]
         if data_da_linha is None:
-            juncoes.append(
-                f"LEFT JOIN ({_subconsulta_dominio(arquivos_de[i], v, referencia, m)})"
-                f" AS r{i} ON {codigo} = r{i}.codigo"
-            )
+            sub = _subconsulta_dominio(arquivos_de[i], v, referencia, m, fim)
+            juncoes.append(f"LEFT JOIN ({sub}) AS r{i} ON {codigo} = r{i}.codigo")
             pares = [(v.nome_rotulo, f"r{i}.rotulo")]
             pares += [
                 (f"{v.nome_rotulo}_n{k}", f"r{i}.n{k}")
@@ -491,14 +543,18 @@ def preparar(  # noqa: PLR0913
             pares = [
                 (
                     v.nome_rotulo,
-                    _rotulo_da_linha(arquivos_de[i], v, codigo, data_da_linha, None),
+                    _rotulo_da_linha(
+                        arquivos_de[i], v, codigo, data_da_linha, None, fim
+                    ),
                 )
             ]
             if m is not None:
                 pares += [
                     (
                         f"{v.nome_rotulo}_n{k}",
-                        _rotulo_da_linha(arquivos_de[i], v, codigo, data_da_linha, k),
+                        _rotulo_da_linha(
+                            arquivos_de[i], v, codigo, data_da_linha, k, fim
+                        ),
                     )
                     for k in range(m + 1)
                 ]
@@ -518,7 +574,7 @@ def preparar(  # noqa: PLR0913
     sql = f"SELECT {', '.join(selecao)} FROM ({base}) AS d " + " ".join(juncoes)
     contagens = []
     for i, v in enumerate(vinculos):
-        codigo = _expressao_codigo(v, arquivos_de[i], "t")
+        codigo = _expressao_codigo(v, arquivos_de[i], "t", tipos[v.coluna])
         contagens.append(
             f"count(*) FILTER (WHERE nullif({codigo}, '') IS NOT NULL "
             f"AND t.{_ident(v.nome_rotulo)} IS NULL), "
@@ -531,6 +587,7 @@ def preparar(  # noqa: PLR0913
         colunas_rotulo=nomes,
         sem_rotulo_sql=sem_rotulo_sql,
         colunas_saida=saida,
+        avisos=avisos,
     )
 
 

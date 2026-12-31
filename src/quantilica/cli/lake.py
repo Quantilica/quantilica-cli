@@ -1462,6 +1462,8 @@ def rotular(
         _mostrar_linhas(nomes, linhas)
     else:
         err_console.print(f"✓ Gravado em [dim]{saida}[/dim]", highlight=False)
+    for aviso in plano.avisos:
+        err_console.print(f"[yellow]{escape(aviso)}[/yellow]", highlight=False)
     for vinculo in plano.vinculos:
         sem, total = contagens[vinculo.nome_rotulo]
         marca = "[yellow]" if sem else "[dim]"
