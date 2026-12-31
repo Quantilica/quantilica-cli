@@ -501,8 +501,13 @@ def test_tabela_hierarquica_nao_duplica_linhas(lake: Path, tmp_path: Path) -> No
     assert result.exit_code == 0, result.output
     df = _ler(saida)
     assert df.height == 7  # igual à entrada (6 + 1), apesar dos 2 níveis
-    assert df["causa_rotulo_n0"].to_list()[:3] == ["Cap I", "Cap II", "Cap I"]
-    assert df["causa_rotulo_n1"].to_list()[:3] == ["Cólera", "Herpes", "Cólera"]
+    # a junção não garante a ordem das linhas: confere por código
+    niveis = df.select("causa", "causa_rotulo_n0", "causa_rotulo_n1").unique()
+    assert sorted(niveis.rows()) == [
+        ("A00", "Cap I", "Cólera"),
+        ("B00", "Cap II", "Herpes"),
+        ("Z99", None, None),
+    ]
     colunas = df.columns
     assert colunas[colunas.index("causa_rotulo") + 1] == "causa_rotulo_n0"
     sem = _rotular(lake, "--tudo", "-c", "causa", "-o", str(tmp_path / "s.parquet"))

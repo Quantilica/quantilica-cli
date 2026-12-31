@@ -491,9 +491,10 @@ def preparar(  # noqa: PLR0913
         _fim_corrente(a, v.dominio_tabela) if referencia is None else None
         for v, a in zip(vinculos, arquivos_de, strict=True)
     ]
+    quando = " nas linhas sem data" if data_da_linha is not None else ""
     avisos = [
         f"{v.dominio_dataset}/{v.dominio_tabela} não tem linhas vigentes: vale a "
-        f"última vigência, até {fim.isoformat()}"
+        f"última vigência, até {fim.isoformat()}{quando}"
         for v, fim in zip(vinculos, fins, strict=True)
         if fim is not None
     ]
