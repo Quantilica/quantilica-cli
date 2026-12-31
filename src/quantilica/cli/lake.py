@@ -4,7 +4,8 @@ Fluxo: bruto local -> ``select`` (visão só com a versão vigente de cada
 arquivo) -> ``build`` (visão -> Parquet) -> ``audit`` (prova que o lake está
 completo e íntegro). O ledger do acervo é opcional em todas as etapas.
 ``propor-contrato`` lê o lake (sem escrever nele) e rascunha o contrato de
-colunas de cada dataset de uma fonte.
+colunas de cada dataset de uma fonte. ``rotular`` devolve um dataset com os
+rótulos dos domínios (``dominio-colunas`` e ``dominio-<x>``) juntados.
 
 ``select`` só depende do ``quantilica-core``. ``build`` e ``audit`` usam o
 ``quantilica-analytics`` (extra ``lake``), importado só quando o comando roda,
@@ -17,6 +18,7 @@ import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -32,7 +34,8 @@ if TYPE_CHECKING:
 app = typer.Typer(
     help=(
         "Montar e auditar o lake: bruto local → select → build → audit; "
-        "propor-contrato rascunha o contrato de colunas."
+        "propor-contrato rascunha o contrato de colunas; rotular junta os rótulos "
+        "dos domínios."
     ),
     no_args_is_help=True,
 )
@@ -828,6 +831,26 @@ def audit(
             "--colunas",
         ),
     ] = 0.001,
+    dominios: Annotated[
+        bool,
+        typer.Option(
+            "--dominios/--no-dominios",
+            help="Confere se cada `dominio` (e `dominios_agrupamento`) declarado "
+            "nos contratos de colunas existe no lake: o dataset de domínio e a "
+            "tabela dentro dele (achado `dominio_inexistente`, que reprova). Os "
+            "contratos vêm do pacote do conversor de cada fonte e de --contratos "
+            "(padrão: desligado)",
+        ),
+    ] = False,
+    contratos: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--contratos",
+            help="Contrato (.columns.toml), pasta de contratos ou repositório de "
+            "fetcher (src/<pacote>/contratos/) para --dominios; repetível",
+            exists=True,
+        ),
+    ] = None,
     json_stdout: Annotated[
         bool,
         typer.Option(
@@ -848,7 +871,11 @@ def audit(
 
     Achados informativos (como `schema_version_ausente`, de um Parquet gravado
     antes do rodapé de versão) aparecem no resumo, mas não reprovam a saída.
+    Com `--dominios`, uma coluna de contrato cujo `dominio` aponta para dataset ou
+    tabela inexistente no lake vira o achado `dominio_inexistente` (reprova).
     """
+    if contratos and not dominios:
+        raise _fail("--contratos só vale com --dominios.", EXIT_USAGE)
     try:
         # extra opcional `lake`: ausente do ambiente de dev padrão
         from quantilica.analytics.lake_audit import (  # pyright: ignore[reportMissingImports]
@@ -880,15 +907,130 @@ def audit(
     except (OSError, ValueError) as exc:
         raise _fail(str(exc)) from exc
 
+    achados_dominio: list[Any] = []
+    notas_dominio: list[str] = []
+    if dominios:
+        achados_dominio, notas_dominio = _auditar_dominios(
+            lake, wanted, contratos or []
+        )
+    ok = report.ok and not achados_dominio
+    if achados_dominio or notas_dominio:
+        texto = _texto_com_dominios(report, achados_dominio, notas_dominio, ok)
+        corpo_json = _json_com_dominios(report, achados_dominio, notas_dominio, ok)
+    else:
+        texto = report.to_text()
+        corpo_json = report.to_json()
     if json_file is not None:
         try:
-            json_file.write_text(report.to_json() + "\n", encoding="utf-8")
+            json_file.write_text(corpo_json + "\n", encoding="utf-8")
         except OSError as exc:
             raise _fail(f"não consegui gravar {json_file}: {exc}") from exc
         err_console.print(f"Relatório JSON em [dim]{json_file}[/dim]", highlight=False)
-    typer.echo(report.to_json() if json_stdout else report.to_text())
-    if not report.ok:
+    typer.echo(corpo_json if json_stdout else texto)
+    if not ok:
         raise typer.Exit(EXIT_FAILURE)
+
+
+def _auditar_dominios(
+    lake: Path, sources: list[str] | None, caminhos: list[Path]
+) -> tuple[list[Any], list[str]]:
+    """Confere os domínios declarados nos contratos; devolve (achados, avisos).
+
+    Contratos: os do pacote do conversor de cada fonte (entry point
+    ``quantilica.lake``) e os de ``caminhos``. Um contrato é conferido na fonte que
+    tem o dataset dele no lake; o domínio é procurado na mesma fonte.
+    """
+    from quantilica.cli import lake_dominios as dom
+
+    fontes = sources or sorted(
+        d.name
+        for d in lake.iterdir()
+        if d.is_dir() and not d.name.startswith((".", "_"))
+    )
+    pares: list[tuple[str, str]] = []  # (fonte ou "", texto do contrato)
+    avisos: list[str] = []
+    for fonte in fontes:
+        try:
+            from quantilica.core.lake import load_lake_converter
+
+            conversor = load_lake_converter(fonte)
+        except Exception:
+            conversor = None
+        if conversor is None:
+            continue
+        for _nome, caminho in dom.contratos_do_conversor(conversor):
+            pares.append((fonte, caminho.read_text(encoding="utf-8")))
+    for caminho in caminhos:
+        achados_arquivos = dom.contratos_em(caminho)
+        if not achados_arquivos:
+            avisos.append(f"--contratos {caminho}: nenhum *.columns.toml encontrado")
+        pares.extend(("", c.read_text(encoding="utf-8")) for c in achados_arquivos)
+    if not pares:
+        avisos.append(
+            "dominios: nenhum contrato de colunas encontrado (informe --contratos "
+            "ou instale o fetcher da fonte); nada conferido"
+        )
+        return [], avisos
+
+    achados: list[Any] = []
+    vistos: set[tuple[str, str, str, str, str]] = set()
+    conferidos = 0
+    for fonte_do_par, texto in pares:
+        try:
+            dataset_id, refs = dom.referencias_do_contrato(texto)
+        except ValueError as exc:
+            avisos.append(f"dominios: contrato ilegível ({exc})")
+            continue
+        if dataset_id is None or not refs:
+            continue
+        candidatas = [fonte_do_par] if fonte_do_par else fontes
+        for fonte in candidatas:
+            if not (lake / fonte / dataset_id).is_dir():
+                continue
+            conferidos += 1
+            for a in dom.conferir_referencias(lake, fonte, refs):
+                chave = (a.fonte, a.dataset, a.coluna, a.chave, a.ref)
+                if chave not in vistos:
+                    vistos.add(chave)
+                    achados.append(a)
+    avisos.append(f"dominios: {conferidos} dataset(s) com domínio declarado conferidos")
+    return achados, avisos
+
+
+def _texto_com_dominios(
+    report: Any, achados: list[Any], avisos: list[str], ok: bool
+) -> str:
+    """Texto do motor mais o bloco de domínios (o status final inclui o dele)."""
+    texto = report.to_text()
+    if not ok and report.ok:
+        texto = texto.replace(": APROVADO", f": REPROVADO ({len(achados)} achados)", 1)
+    linhas = [f"  aviso: {a}" for a in avisos]
+    if achados:
+        from quantilica.cli.lake_dominios import CATEGORIA_AUDITORIA
+
+        linhas.append(
+            f"  {CATEGORIA_AUDITORIA}: {len(achados)}  "
+            "(domínio declarado no contrato que não existe no lake)"
+        )
+        linhas += [f"    {a.fonte}/{a.dataset}: {a.mensagem}" for a in achados]
+    return texto + "\n" + "\n".join(linhas)
+
+
+def _json_com_dominios(
+    report: Any, achados: list[Any], avisos: list[str], ok: bool
+) -> str:
+    import json
+
+    from quantilica.cli.lake_dominios import CATEGORIA_AUDITORIA
+
+    corpo = report.to_dict()
+    corpo["ok"] = ok
+    corpo["findings"] = [*corpo["findings"], *(a.to_dict() for a in achados)]
+    if achados:
+        corpo["findings_by_category"][CATEGORIA_AUDITORIA] = len(achados)
+    corpo["notes"] = [*corpo["notes"], *avisos]
+    corpo["checks"]["dominios"] = "ok" if not achados else "reprovado"
+    return json.dumps(corpo, indent=2, ensure_ascii=False)
 
 
 def _lake_padrao() -> Path:
@@ -1066,3 +1208,243 @@ def _resumo_propostas(propostas: list[Any]) -> str:
     saida = [formatar(cabecalho), formatar(tuple("-" * w for w in larguras))]
     saida += [formatar(linha) for linha in linhas]
     return "\n".join(saida)
+
+
+class FormatoSaida(StrEnum):
+    """Formato do arquivo de ``lake rotular``."""
+
+    parquet = "parquet"
+    csv = "csv"
+
+
+def _split_valores(itens: list[str] | None) -> list[str]:
+    return [p.strip() for item in (itens or []) for p in item.split(",") if p.strip()]
+
+
+def _formato_da_saida(
+    saida: Path | None, formato: FormatoSaida | None
+) -> FormatoSaida | None:
+    """O formato pedido ou o da extensão de ``saida`` (``.parquet`` ou ``.csv``)."""
+    if saida is None or formato is not None:
+        return formato
+    sufixo = saida.suffix.lower()
+    if sufixo == ".parquet":
+        return FormatoSaida.parquet
+    if sufixo == ".csv":
+        return FormatoSaida.csv
+    raise _fail(
+        f"não sei o formato de {saida.name}: use .parquet ou .csv, ou --formato",
+        EXIT_USAGE,
+    )
+
+
+def _data_referencia(texto: str | None) -> date | None:
+    if texto is None:
+        return None
+    try:
+        return date.fromisoformat(texto)
+    except ValueError:
+        raise _fail(
+            f"--data-referencia {texto!r} inválida: use AAAA-MM-DD", EXIT_USAGE
+        ) from None
+
+
+@app.command("rotular")
+def rotular(
+    source: Annotated[
+        str, typer.Argument(metavar="SOURCE", help="Id da fonte (pasta do lake)")
+    ],
+    dataset: Annotated[
+        str, typer.Argument(metavar="DATASET", help="Dataset de dados a rotular")
+    ],
+    lake: Annotated[
+        Path | None,
+        typer.Option(
+            "--lake",
+            help="Raiz do lake, só lida (padrão: QUANTILICA_LAKE_DIR)",
+            file_okay=False,
+        ),
+    ] = None,
+    coluna: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-c",
+            "--coluna",
+            help="Coluna a rotular (repetível ou separada por vírgula); padrão: "
+            "todas as que o dominio-colunas liga a um domínio",
+        ),
+    ] = None,
+    agrupamentos: Annotated[
+        bool,
+        typer.Option(
+            "--agrupamentos",
+            help="Junta também os domínios não principais (`dominios_agrupamento` "
+            "do contrato: faixa, capítulo, região); padrão: só o principal",
+        ),
+    ] = False,
+    niveis: Annotated[
+        bool,
+        typer.Option(
+            "--niveis",
+            help="Tabela hierárquica: além do rótulo do nível mais específico, "
+            "uma coluna <coluna>_rotulo_n<k> por nível (n0 = o mais amplo)",
+        ),
+    ] = False,
+    data_da_linha: Annotated[
+        str | None,
+        typer.Option(
+            "--data-da-linha",
+            metavar="COLUNA",
+            help="Vigência pela data desta coluna de cada linha, no lugar de uma "
+            "data de referência única (data nula: o vigente)",
+        ),
+    ] = None,
+    data_referencia: Annotated[
+        str | None,
+        typer.Option(
+            "--data-referencia",
+            metavar="AAAA-MM-DD",
+            help="Vigência do domínio nesta data (início <= data <= fim, nulo = "
+            "aberto); padrão: o vigente (sem data de fim)",
+        ),
+    ] = None,
+    particao: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-p",
+            "--particao",
+            metavar="CHAVE=VALOR",
+            help="Só esta partição/valor (ex.: ano=2024; repetível; valores "
+            "separados por vírgula valem como 'um destes')",
+        ),
+    ] = None,
+    limite: Annotated[
+        int | None,
+        typer.Option(
+            "-n",
+            "--limite",
+            min=1,
+            help="No máximo N linhas (padrão: 20 na tela; sem limite com --saida "
+            "só se houver --particao ou --tudo)",
+        ),
+    ] = None,
+    tudo: Annotated[
+        bool,
+        typer.Option(
+            "--tudo",
+            help="Com --saida, aceita materializar o dataset inteiro (sem "
+            "--particao nem --limite)",
+        ),
+    ] = False,
+    saida: Annotated[
+        Path | None,
+        typer.Option(
+            "-o",
+            "--saida",
+            help="Arquivo de saída (.parquet ou .csv, pela extensão); sem ele, "
+            "mostra as linhas na tela. Nunca dentro do lake",
+            dir_okay=False,
+        ),
+    ] = None,
+    formato: Annotated[
+        FormatoSaida | None,
+        typer.Option("--formato", help="Formato da saída (padrão: pela extensão)"),
+    ] = None,
+) -> None:
+    """Devolve o dataset com os rótulos dos códigos juntados.
+
+    Lê o dataset `dominio-colunas` da fonte para saber qual tabela de domínio vale
+    para cada coluna codificada, e junta o rótulo numa coluna nova ao lado do
+    código, que permanece: `sexo` ganha `sexo_rotulo` (domínio principal; um
+    não principal, com --agrupamentos, vira `<coluna>_<tabela>`). Tabela
+    hierárquica (uma linha por nível): o rótulo é o do nível mais específico e a
+    saída nunca tem mais linhas que a entrada; --niveis acrescenta um por nível.
+    Código sem rótulo fica com rótulo nulo, e o comando informa quantos por
+    coluna. `posicao`/`tamanho` do vínculo valem quando só parte do valor é o
+    código (sem `tamanho`, vale o comprimento máximo do código da tabela).
+    O lake só é lido. Exige o extra `lake`.
+
+    Exemplo: quantilica lake rotular datasus sim-do -p ano=2022 -c sexo -o do.csv
+    """
+    try:
+        import duckdb  # noqa: F401  # pyright: ignore[reportMissingImports]
+    except ImportError as exc:
+        raise _missing_analytics("rotular", exc) from None
+    from quantilica.cli import lake_dominios as dom
+
+    raiz = lake if lake is not None else _lake_padrao()
+    if raiz is None or not raiz.is_dir():
+        raise _fail(
+            "informe o lake com --lake (ou QUANTILICA_LAKE_DIR)"
+            + (f"; {raiz} não existe" if raiz is not None else "")
+        )
+    referencia = _data_referencia(data_referencia)
+    if saida is not None and _dentro_de(saida, raiz):
+        raise _fail("--saida não pode ficar dentro do lake: o comando só lê o lake.")
+    fmt = _formato_da_saida(saida, formato)
+    particoes = _split_valores(particao)
+    if saida is not None and limite is None and not particoes and not tudo:
+        raise _fail(
+            "sem --particao nem --limite, --saida materializaria o dataset inteiro: "
+            "restrinja o período ou confirme com --tudo.",
+            EXIT_USAGE,
+        )
+    if saida is None and limite is None:
+        limite = dom.LIMITE_TELA
+    try:
+        plano = dom.preparar(
+            raiz,
+            source,
+            dataset,
+            colunas=_split_valores(coluna) or None,
+            agrupamentos=agrupamentos,
+            niveis=niveis,
+            data_da_linha=data_da_linha,
+            referencia=referencia,
+            particoes=particoes,
+            limite=limite,
+        )
+        if saida is None:
+            nomes, linhas = dom.executar(plano)
+        else:
+            saida.parent.mkdir(parents=True, exist_ok=True)
+            dom.executar(plano, saida, (fmt or FormatoSaida.parquet).value)
+        contagens = dom.contar_sem_rotulo(plano)
+    except dom.DominioErro as exc:
+        raise _fail(str(exc)) from exc
+    except KeyboardInterrupt:
+        err_console.print("[yellow]Interrompido.[/yellow]")
+        raise typer.Exit(EXIT_INTERRUPTED) from None
+    except OSError as exc:
+        raise _fail(str(exc)) from exc
+    except Exception as exc:  # erro do DuckDB (esquema, arquivo ilegível)
+        if exc.__class__.__module__.startswith("duckdb"):
+            raise _fail(f"{exc.__class__.__name__}: {exc}") from exc
+        raise
+
+    if saida is None:
+        _mostrar_linhas(nomes, linhas)
+    else:
+        err_console.print(f"✓ Gravado em [dim]{saida}[/dim]", highlight=False)
+    for aviso in plano.avisos:
+        err_console.print(f"[yellow]{escape(aviso)}[/yellow]", highlight=False)
+    for vinculo in plano.vinculos:
+        sem, total = contagens[vinculo.nome_rotulo]
+        marca = "[yellow]" if sem else "[dim]"
+        err_console.print(
+            f"{marca}{escape(vinculo.nome_rotulo)}: {sem} de {total} códigos sem "
+            f"rótulo ({escape(vinculo.dominio_dataset)}/"
+            f"{escape(vinculo.dominio_tabela)})[/]",
+            highlight=False,
+        )
+
+
+def _mostrar_linhas(nomes: list[str], linhas: list[tuple[Any, ...]]) -> None:
+    from rich.table import Table
+
+    tabela = Table(show_header=True, header_style="bold")
+    for nome in nomes:
+        tabela.add_column(nome, overflow="fold")
+    for linha in linhas:
+        tabela.add_row(*("" if v is None else str(v) for v in linha))
+    console.print(tabela)
