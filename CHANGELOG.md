@@ -5,6 +5,13 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Alterado
+
+- Partes internas de `quantilica.cli.lake`, `lake_contrato` e `lake_dominios` foram para o pacote privado `quantilica.cli._lake`. Comandos, saídas e nomes importáveis desses três módulos continuam os mesmos.
+- Um monkeypatch nesses módulos pode perder efeito, no todo ou em parte, para os nomes que foram para `_lake`: o código movido os lê de lá. É o caso de `err_console` (os avisos do `lake select` e do `build` e o andamento deixam de seguir a troca), de `TOLERANCIA`, de `SENTINELAS_SUSPEITAS` e das funções auxiliares.
+
 ## [0.41.0] - 2027-01-01
 
 ### Adicionado
