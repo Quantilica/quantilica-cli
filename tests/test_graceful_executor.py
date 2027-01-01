@@ -55,9 +55,12 @@ def test_interrupcao_cancela_os_pendentes(sinal: type[BaseException]) -> None:
 
 
 _COLETOR = """
-import sys, time
+import signal, sys, time
 from pathlib import Path
 from quantilica.cli.sdk import FetcherApp
+
+# Quem roda a suíte com ``&`` ou ``nohup`` deixa o SIGINT ignorado nos filhos.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 feitos = Path(sys.argv.pop(1))
 
