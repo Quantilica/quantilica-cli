@@ -5,6 +5,25 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Adicionado
+
+- `quantilica.cli.protocol`: `CatalogEntry` (a entrada de catálogo como o host a lê), `Converter` e `Collector`.
+- `quantilica.cli.testing`: conferência do contrato para os testes do coletor (`ProtocolTests`, `check_catalog`, `check_collector`, `check_converter`). Acusa campo, parâmetro ou gancho com nome parecido com um do host, que hoje some sem erro, e gancho com assinatura que o host não consegue chamar. Um desvio conhecido se declara em `ProtocolTests.known_deviations`, com o motivo. O host não mudou o que aceita.
+
+### Alterado
+
+- O código de `quantilica.cli.sdk` foi dividido em módulos por assunto (pacote interno `quantilica.cli._sdk`). `FetcherApp` e a API do SDK continuam sendo importados de `quantilica.cli.sdk`.
+- Trocar um nome por monkeypatch em `quantilica.cli.sdk` só tem efeito para `HttpClient`, `_PROBE_BACKOFF_S` e os que o `FetcherApp.__init__` usa (`default_client`, `default_path_builder`, `derive_fetcher_info`). Os demais nomes passam a ser lidos de dentro de `quantilica.cli._sdk`, que é privado.
+- Deixam de existir em `quantilica.cli.sdk` nomes que ele só importava: `httpx2` e o Rich; do core, `FetchError`, `HttpStatusError`, `FreshnessPolicy`, `ProgressCallback`, `DEFAULT_RETRY_EXCEPTIONS`, `StampedDataRepository` e funções de caminho e manifesto; do cli, `SummaryRecorder`, `SUMMARY_SCHEMA_VERSION`, `ProgressPool`, `graceful_executor`, as barras de progresso, `setup_rich_logging` e o que vinha de `vigente`; e módulos da biblioteca padrão. Importe-os da origem.
+
+### Corrigido
+
+- `download_datasets` paralelo: `self.client` era trocado no objeto compartilhado pelas threads, e uma podia ler o cliente de outra. Cada thread passa a enxergar o seu; fora delas o app mantém o cliente dele. Antes, depois de um Ctrl-C o app também podia ficar com o cliente de uma thread.
+- `ui.graceful_executor`: um erro dentro do bloco saía na hora e deixava os downloads pendentes rodando em segundo plano. Agora ele só sai depois que eles terminam.
+- Ctrl-C no `sync` e no `check` em paralelo: os downloads pendentes são cancelados. Antes o comando avisava a interrupção, mas eles rodavam até o fim antes de o processo acabar. Vale para quem usa `ui.graceful_executor` e levanta `typer.Exit`.
+
 ## [0.40.0] - 2027-01-01
 
 ### Adicionado
