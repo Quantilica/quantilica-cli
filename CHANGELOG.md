@@ -7,6 +7,11 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+### Adicionado
+
+- `quantilica.cli.protocol`: `CatalogEntry` (a entrada de catálogo como o host a lê), `Converter` e `Collector`.
+- `quantilica.cli.testing`: conferência do contrato para os testes do coletor (`ProtocolTests`, `check_catalog`, `check_collector`, `check_converter`). Acusa campo ou parâmetro com nome parecido com um do host, que hoje some sem erro. O host não mudou o que aceita.
+
 ### Alterado
 
 - O código de `quantilica.cli.sdk` foi dividido em módulos por assunto (pacote interno `quantilica.cli._sdk`). `FetcherApp` e os nomes do pacote continuam sendo importados de `quantilica.cli.sdk`; nomes da biblioteca padrão e do Rich que só vazavam pelo módulo deixam de estar lá.
