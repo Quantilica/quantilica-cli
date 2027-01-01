@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from quantilica.cli import lake as lake_cli
 from quantilica.cli.cli import app
 
 pl = pytest.importorskip("polars")
@@ -273,6 +274,28 @@ def test_saida_csv_e_particao(lake: Path, tmp_path: Path) -> None:
     assert len(linhas) == 1
     assert linhas[0]["sexo"] == "2" and linhas[0]["sexo_rotulo"] == "Feminino"
     assert linhas[0]["ano"] == "2023"
+
+
+@pytest.mark.parametrize(
+    "particao", [["ano=2022,2023"], ["ano=2022", "ano=2023"], [" ano=2022, 2023 "]]
+)
+def test_particao_com_varios_valores(
+    lake: Path, tmp_path: Path, particao: list[str]
+) -> None:
+    saida = tmp_path / "out.csv"
+    opcoes = [x for p in particao for x in ("-p", p)]
+    result = _rotular(lake, *opcoes, "-c", "sexo", "-o", str(saida))
+    assert result.exit_code == 0, result.output
+    with saida.open(encoding="utf-8", newline="") as fh:
+        assert {linha["ano"] for linha in csv.DictReader(fh)} == {"2022", "2023"}
+
+
+def test_particao_com_chaves_diferentes_no_mesmo_item() -> None:
+    assert lake_cli._split_particoes(["ano=2006,mes=06"]) == ["ano=2006", "mes=06"]
+    assert lake_cli._split_particoes(["ano=2006,2007,mes=06"]) == [
+        "ano=2006,2007",
+        "mes=06",
+    ]
 
 
 def test_formato_explicito_e_extensao_desconhecida(lake: Path, tmp_path: Path) -> None:

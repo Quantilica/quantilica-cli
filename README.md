@@ -285,6 +285,12 @@ quantilica lake rotular datasus sih-rd -p ano=2022 --data-da-linha dt_inter -o r
 - Código sem rótulo fica com rótulo nulo; o comando informa, por coluna de rótulo, quantos
   códigos (não vazios) ficaram sem rótulo (stderr). Código nulo ou vazio não é contado.
   Exige o extra `lake`.
+- **Tabela por época:** a coluna cujo código muda de sentido com o tempo fica no dataset
+  opcional `dominio-epocas` (colunas do `dominio-colunas` mais `desde` e `ate`, `AAAA` ou
+  `AAAA-MM`). O rótulo sai da tabela do `ano` (ou da competência `ano`/`mes`) da linha, na
+  vigência do fim do período (a corrente, se aberto); período sem entrada fica sem rótulo.
+  `--data-referencia` e `--data-da-linha` não valem para essas colunas (o comando avisa).
+  Um `quantilica-cli` anterior ignora o `dominio-epocas` e deixa essas colunas sem rótulo.
 - O destino de cada vínculo tem de estar no esquema de domínio da mesma fonte
   (`tabela`, `tipo_tabela`, `codigo`, `rotulo`, `nivel`, `data_inicio_vigencia`,
   `data_fim_vigencia`) e conter a tabela; senão o comando sai com erro de uso dizendo a

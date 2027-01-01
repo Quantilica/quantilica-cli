@@ -12,6 +12,12 @@ codificada de cada dataset::
     dataset, coluna, nome_na_fonte, dominio_dataset, dominio_tabela,
     tipo_tabela, posicao, tamanho, principal
 
+A coluna cujo código muda de sentido com o tempo fica no dataset opcional
+``dominio-epocas`` (e não no ``dominio-colunas``): as mesmas colunas mais ``desde``
+e ``ate`` (``AAAA`` ou ``AAAA-MM``; nulo é intervalo aberto), uma linha por
+período. A tabela é escolhida pelo ``ano`` (ou ``ano``/``mes``) da linha; período
+sem entrada fica sem rótulo.
+
 Este módulo lê esses dois formatos (só lê o lake) e depende do DuckDB, que o
 ``quantilica-analytics`` (extra ``lake``) já traz. Nada é importado na carga do
 módulo além da biblioteca padrão.
@@ -22,13 +28,15 @@ from __future__ import annotations
 import re
 import tomllib
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
-from datetime import date
+from dataclasses import dataclass, field, replace
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 DOMINIO_COLUNAS = "dominio-colunas"
 """Dataset (na fonte) com o vínculo coluna -> domínio."""
+DOMINIO_EPOCAS = "dominio-epocas"
+"""Dataset (na fonte, opcional) com o vínculo coluna -> domínio por período."""
 SUFIXO_ROTULO = "_rotulo"
 """Sufixo da coluna de rótulo do domínio principal (``sexo`` -> ``sexo_rotulo``)."""
 TIPO_ROTULO = "rotulo"
@@ -38,6 +46,7 @@ LIMITE_TELA = 20
 CATEGORIA_AUDITORIA = "dominio_inexistente"
 
 _REF = re.compile(r"^(?P<dataset>[^/]+)/(?P<tabela>[^/]+)$")
+_PERIODO = re.compile(r"^(\d{4})(?:-(0[1-9]|1[0-2]))?$")
 
 
 class DominioErro(ValueError):
@@ -97,6 +106,55 @@ def _arquivos_ou_erro(lake: Path, fonte: str, dataset: str) -> list[Path]:
 
 
 @dataclass(frozen=True)
+class Trecho:
+    """A tabela de uma coluna num período (uma linha de ``dominio-epocas``)."""
+
+    dominio_dataset: str
+    dominio_tabela: str
+    tipo_tabela: str | None
+    desde: str | None
+    ate: str | None
+
+    @property
+    def periodo(self) -> str:
+        if self.desde is None:
+            return f"até {self.ate}"
+        if self.ate is None:
+            return f"desde {self.desde}"
+        return f"{self.desde} a {self.ate}"
+
+    @property
+    def mensal(self) -> bool:
+        return any(v is not None and "-" in v for v in (self.desde, self.ate))
+
+    @property
+    def fim_do_periodo(self) -> date | None:
+        """Último dia de ``ate``; ``None`` no período aberto."""
+        if self.ate is None:
+            return None
+        ano, _, mes = self.ate.partition("-")
+        if not mes or mes == "12":
+            return date(int(ano), 12, 31)
+        return date(int(ano), int(mes) + 1, 1) - timedelta(days=1)
+
+    def condicao(self, mensal: bool) -> str:
+        """SQL: a linha de dados (alias ``d``) é deste período."""
+        ano = "TRY_CAST(d.ano AS INTEGER)"
+        chave = f"({ano} * 100 + TRY_CAST(d.mes AS INTEGER))" if mensal else ano
+        partes = []
+        for texto, operador, mes_padrao in (
+            (self.desde, ">=", 1),
+            (self.ate, "<=", 12),
+        ):
+            if texto is None:
+                continue
+            a, _, m = texto.partition("-")
+            limite = int(a) * 100 + int(m or mes_padrao) if mensal else int(a)
+            partes.append(f"{chave} {operador} {limite}")
+        return " AND ".join(partes)
+
+
+@dataclass(frozen=True)
 class Vinculo:
     """Uma linha de ``dominio-colunas``: a coluna ``coluna`` usa ``dominio_*``."""
 
@@ -107,6 +165,17 @@ class Vinculo:
     posicao: int | None
     tamanho: int | None
     principal: bool
+    epocas: tuple[Trecho, ...] = ()
+    """Tabelas por período (``dominio-epocas``); ``dominio_*`` é então a primeira."""
+
+    @property
+    def alvo(self) -> str:
+        """A tabela que dá o rótulo (ou as tabelas por período), para as mensagens."""
+        if not self.epocas:
+            return f"{self.dominio_dataset}/{self.dominio_tabela}"
+        return "; ".join(
+            f"{e.dominio_dataset}/{e.dominio_tabela} {e.periodo}" for e in self.epocas
+        )
 
     @property
     def nome_rotulo(self) -> str:
@@ -160,7 +229,7 @@ def ler_vinculos(lake: Path, fonte: str, dataset: str) -> list[Vinculo]:
         ).fetchall()
     finally:
         con.close()
-    return [
+    fixos = [
         Vinculo(
             coluna=str(c),
             dominio_dataset=str(dd),
@@ -171,6 +240,86 @@ def ler_vinculos(lake: Path, fonte: str, dataset: str) -> list[Vinculo]:
             principal=bool(pr) if pr is not None else True,
         )
         for c, dd, dt, tt, p, t, pr in linhas
+    ]
+    por_epoca = _ler_epocas(lake, fonte, dataset)
+    repetidas = {v.coluna for v in por_epoca} & {v.coluna for v in fixos if v.principal}
+    if repetidas:
+        raise DominioErro(
+            f"{fonte}: coluna(s) em {DOMINIO_COLUNAS} e em {DOMINIO_EPOCAS}: "
+            + ", ".join(sorted(repetidas))
+        )
+    return fixos + por_epoca
+
+
+def _ler_epocas(lake: Path, fonte: str, dataset: str) -> list[Vinculo]:
+    """Vínculos por período do ``dataset`` (``dominio-epocas``, se o lake o tem)."""
+    if not (lake / fonte / DOMINIO_EPOCAS).is_dir():
+        return []
+    arquivos = _arquivos_ou_erro(lake, fonte, DOMINIO_EPOCAS)
+    quem = f"{fonte}/{DOMINIO_EPOCAS}"
+    con = _conexao()
+    try:
+        cols = {
+            r[0]
+            for r in con.execute(
+                f"DESCRIBE SELECT * FROM {_leitura(arquivos)}"
+            ).fetchall()
+        }
+        pedidas = ["dataset", "coluna", "dominio_dataset", "dominio_tabela"]
+        pedidas += ["desde", "ate"]
+        if faltam := [c for c in pedidas if c not in cols]:
+            raise DominioErro(f"{quem} sem as colunas {', '.join(faltam)}")
+        opcionais = [
+            _ident(c) if c in cols else "NULL"
+            for c in ("tipo_tabela", "posicao", "tamanho")
+        ]
+        linhas = con.execute(
+            "SELECT coluna, dominio_dataset, dominio_tabela, desde, ate, "
+            f"{', '.join(opcionais)} FROM {_leitura(arquivos)} WHERE dataset = ? "
+            "ORDER BY coluna, desde NULLS FIRST, ate",
+            [dataset],
+        ).fetchall()
+    finally:
+        con.close()
+    grupos: dict[tuple[str, int | None, int | None], list[Trecho]] = {}
+    for coluna, dd, dt, desde, ate, tipo, posicao, tamanho in linhas:
+        ruins = [
+            v for v in (desde, ate) if v is not None and not _PERIODO.match(str(v))
+        ]
+        if ruins:
+            raise DominioErro(
+                f"{quem}: {coluna}: período {ruins[0]!r} inválido (AAAA ou AAAA-MM)"
+            )
+        if desde is None and ate is None:
+            raise DominioErro(f"{quem}: {coluna}: linha sem desde nem ate")
+        chave = (
+            str(coluna),
+            int(posicao) if posicao is not None else None,
+            int(tamanho) if tamanho is not None else None,
+        )
+        grupos.setdefault(chave, []).append(
+            Trecho(
+                str(dd),
+                str(dt),
+                str(tipo) if tipo is not None else None,
+                str(desde) if desde is not None else None,
+                str(ate) if ate is not None else None,
+            )
+        )
+    if len({coluna for coluna, _, _ in grupos}) != len(grupos):
+        raise DominioErro(f"{quem}: posicao/tamanho diferentes na mesma coluna")
+    return [
+        Vinculo(
+            coluna=coluna,
+            dominio_dataset=trechos[0].dominio_dataset,
+            dominio_tabela=trechos[0].dominio_tabela,
+            tipo_tabela=trechos[0].tipo_tabela,
+            posicao=posicao,
+            tamanho=tamanho,
+            principal=True,
+            epocas=tuple(trechos),
+        )
+        for (coluna, posicao, tamanho), trechos in grupos.items()
     ]
 
 
@@ -441,6 +590,107 @@ def _expressao_codigo(
     return f"trim(substr({valor}, {inicio}, {tamanho}))"
 
 
+@dataclass(frozen=True)
+class _Parte:
+    """Uma tabela a juntar: a da coluna ou a de um período dela."""
+
+    vinculo: Vinculo
+    arquivos: list[Path]
+    referencia: date | None
+    fim: date | None
+    condicao: str | None = None
+
+
+def _partes(
+    lake: Path,
+    fonte: str,
+    v: Vinculo,
+    referencia: date | None,
+    dados: Sequence[Path],
+    esquema: Sequence[str],
+) -> list[_Parte]:
+    if not v.epocas:
+        arquivos = _arquivos_do_dominio(lake, fonte, v)
+        fim = _fim_corrente(arquivos, v.dominio_tabela) if referencia is None else None
+        return [_Parte(v, arquivos, referencia, fim)]
+    mensal = any(e.mensal for e in v.epocas)
+    if "ano" not in esquema or (
+        mensal
+        and not all(any(p.name.startswith("mes=") for p in a.parents) for a in dados)
+    ):
+        raise DominioErro(
+            f"{v.coluna}: {DOMINIO_EPOCAS} pede "
+            + ("ano e mês: só vale em conjunto mensal" if mensal else "o ano")
+            + " (partição do lake)"
+        )
+    partes: list[_Parte] = []
+    for e in v.epocas:
+        trecho = replace(
+            v,
+            dominio_dataset=e.dominio_dataset,
+            dominio_tabela=e.dominio_tabela,
+            epocas=(),
+        )
+        arquivos = _arquivos_do_dominio(lake, fonte, trecho)
+        # a vigência da tabela é a do fim do período; no aberto, a corrente
+        ate = e.fim_do_periodo
+        fim = _fim_corrente(arquivos, e.dominio_tabela) if ate is None else None
+        partes.append(_Parte(trecho, arquivos, ate, fim, e.condicao(mensal)))
+    return partes
+
+
+def _juncoes_da_coluna(  # noqa: PLR0913
+    i: int,
+    v: Vinculo,
+    partes: list[_Parte],
+    tipo: str,
+    maximo: int | None,
+    data_da_linha: str | None,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """``(junções, [(coluna de saída, expressão)])`` da coluna ``v``."""
+    campos = [(v.nome_rotulo, "rotulo")]
+    if maximo is not None:
+        campos += [(f"{v.nome_rotulo}_n{k}", f"n{k}") for k in range(maximo + 1)]
+    if data_da_linha is not None and not v.epocas:
+        p = partes[0]
+        codigo = _expressao_codigo(p.vinculo, p.arquivos, "d", tipo)
+        return [], [
+            (
+                nome,
+                _rotulo_da_linha(
+                    p.arquivos,
+                    p.vinculo,
+                    codigo,
+                    data_da_linha,
+                    None if k == 0 else k - 1,
+                    p.fim,
+                ),
+            )
+            for k, (nome, _) in enumerate(campos)
+        ]
+    juncoes: list[str] = []
+    aliases: list[str] = []
+    for j, p in enumerate(partes):
+        codigo = _expressao_codigo(p.vinculo, p.arquivos, "d", tipo)
+        alias = f"r{i}_{j}"
+        aliases.append(alias)
+        sub = _subconsulta_dominio(p.arquivos, p.vinculo, p.referencia, maximo, p.fim)
+        quando = f" AND {p.condicao}" if p.condicao else ""
+        juncoes.append(
+            f"LEFT JOIN ({sub}) AS {alias} ON {codigo} = {alias}.codigo{quando}"
+        )
+    # os períodos não se sobrepõem: no máximo uma junção casa por linha
+    return juncoes, [
+        (
+            nome,
+            f"{aliases[0]}.{coluna}"
+            if len(aliases) == 1
+            else f"coalesce({', '.join(f'{a}.{coluna}' for a in aliases)})",
+        )
+        for nome, coluna in campos
+    ]
+
+
 def preparar(  # noqa: PLR0913
     lake: Path,
     fonte: str,
@@ -486,26 +736,38 @@ def preparar(  # noqa: PLR0913
         )
     vinculos = _escolher_vinculos(vinculos, esquema, colunas, agrupamentos, dataset)
     # esquema, tabela e arquivos de cada domínio, antes de montar qualquer SQL
-    arquivos_de = [_arquivos_do_dominio(lake, fonte, v) for v in vinculos]
-    fins = [
-        _fim_corrente(a, v.dominio_tabela) if referencia is None else None
-        for v, a in zip(vinculos, arquivos_de, strict=True)
-    ]
+    partes_de = [_partes(lake, fonte, v, referencia, dados, esquema) for v in vinculos]
     quando = " nas linhas sem data" if data_da_linha is not None else ""
     avisos = [
-        f"{v.dominio_dataset}/{v.dominio_tabela} não tem linhas vigentes: vale a "
-        f"última vigência, até {fim.isoformat()}{quando}"
-        for v, fim in zip(vinculos, fins, strict=True)
-        if fim is not None
+        f"{p.vinculo.alvo} não tem linhas vigentes: vale a última vigência, até "
+        f"{p.fim.isoformat()}{'' if v.epocas else quando}"
+        for v, partes in zip(vinculos, partes_de, strict=True)
+        for p in partes
+        if p.fim is not None
     ]
+    if (referencia is not None or data_da_linha is not None) and any(
+        v.epocas for v in vinculos
+    ):
+        avisos.append(
+            "coluna(s) com tabela por época ("
+            + ", ".join(v.coluna for v in vinculos if v.epocas)
+            + "): a tabela e a vigência saem do ano da linha, e "
+            "--data-referencia/--data-da-linha não valem para elas"
+        )
     maximos = [
-        (_consulta_escalar(a, v.dominio_tabela, "max(coalesce(nivel, 0))") or 0)
+        max(
+            _consulta_escalar(
+                p.arquivos, p.vinculo.dominio_tabela, "max(coalesce(nivel, 0))"
+            )
+            or 0
+            for p in partes
+        )
         if niveis
         else None
-        for v, a in zip(vinculos, arquivos_de, strict=True)
+        for partes in partes_de
     ]
     extras = [
-        [f"{v.nome_rotulo}_n{k}" for k in range((m or 0) + 1)] if m is not None else []
+        [f"{v.nome_rotulo}_n{k}" for k in range(m + 1)] if m is not None else []
         for v, m in zip(vinculos, maximos, strict=True)
     ]
     nomes = [v.nome_rotulo for v in vinculos]
@@ -527,39 +789,17 @@ def preparar(  # noqa: PLR0913
 
     juncoes: list[str] = []
     expressoes: dict[int, list[tuple[str, str]]] = {}  # i -> [(nome, expressão)]
+    codigos: list[str] = []
     for i, v in enumerate(vinculos):
-        codigo = _expressao_codigo(v, arquivos_de[i], "d", tipos[v.coluna])
-        m = maximos[i]
-        fim = fins[i]
-        if data_da_linha is None:
-            sub = _subconsulta_dominio(arquivos_de[i], v, referencia, m, fim)
-            juncoes.append(f"LEFT JOIN ({sub}) AS r{i} ON {codigo} = r{i}.codigo")
-            pares = [(v.nome_rotulo, f"r{i}.rotulo")]
-            pares += [
-                (f"{v.nome_rotulo}_n{k}", f"r{i}.n{k}")
-                for k in range((m or 0) + 1)
-                if m is not None
-            ]
-        else:
-            pares = [
-                (
-                    v.nome_rotulo,
-                    _rotulo_da_linha(
-                        arquivos_de[i], v, codigo, data_da_linha, None, fim
-                    ),
-                )
-            ]
-            if m is not None:
-                pares += [
-                    (
-                        f"{v.nome_rotulo}_n{k}",
-                        _rotulo_da_linha(
-                            arquivos_de[i], v, codigo, data_da_linha, k, fim
-                        ),
-                    )
-                    for k in range(m + 1)
-                ]
-        expressoes[i] = pares
+        tipo = tipos[v.coluna]
+        primeira = partes_de[i][0]
+        codigos.append(
+            _expressao_codigo(primeira.vinculo, primeira.arquivos, "t", tipo)
+        )
+        novas, expressoes[i] = _juncoes_da_coluna(
+            i, v, partes_de[i], tipo, maximos[i], data_da_linha
+        )
+        juncoes += novas
     por_coluna: dict[str, list[int]] = {}
     for i, v in enumerate(vinculos):
         por_coluna.setdefault(v.coluna, []).append(i)
@@ -575,7 +815,7 @@ def preparar(  # noqa: PLR0913
     sql = f"SELECT {', '.join(selecao)} FROM ({base}) AS d " + " ".join(juncoes)
     contagens = []
     for i, v in enumerate(vinculos):
-        codigo = _expressao_codigo(v, arquivos_de[i], "t", tipos[v.coluna])
+        codigo = codigos[i]
         contagens.append(
             f"count(*) FILTER (WHERE nullif({codigo}, '') IS NOT NULL "
             f"AND t.{_ident(v.nome_rotulo)} IS NULL), "
@@ -643,7 +883,8 @@ def referencias_do_contrato(texto: str) -> tuple[str | None, list[Referencia]]:
     """``(id do dataset, referências de domínio)`` de um contrato TOML.
 
     Lê só o TOML (independe da versão do ``quantilica-analytics``): as chaves
-    ``dominio`` e ``dominios_agrupamento`` de cada ``[[coluna]]``.
+    ``dominio``, ``dominios_agrupamento`` e ``dominios_por_epoca`` de cada
+    ``[[coluna]]``.
     """
     dados = tomllib.loads(texto)
     bloco = dados.get("dataset")
@@ -663,6 +904,13 @@ def referencias_do_contrato(texto: str) -> tuple[str | None, list[Referencia]]:
                 Referencia(dataset_id, nome, "dominios_agrupamento", item)
                 for item in extras
                 if isinstance(item, str)
+            )
+        epocas = coluna.get("dominios_por_epoca")
+        if isinstance(epocas, list):
+            refs.extend(
+                Referencia(dataset_id, nome, "dominios_por_epoca", e["dominio"])
+                for e in epocas
+                if isinstance(e, dict) and isinstance(e.get("dominio"), str)
             )
     return dataset_id, refs
 
