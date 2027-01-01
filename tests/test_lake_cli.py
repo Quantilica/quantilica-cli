@@ -537,6 +537,40 @@ def test_build_progress_goes_to_stderr_not_stdout(
     assert logging.getLogger("quantilica").propagate is True
 
 
+def test_audit_json_stays_pure_when_the_engine_logs(
+    corpus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _need("quantilica.analytics.lake_audit")
+    import logging
+
+    engine = sys.modules["quantilica.analytics.lake_audit"]
+    real = engine.lake_audit
+
+    def chatty(lake_dir, **kwargs):
+        logging.getLogger("quantilica.analytics.lake_audit").info("andamento-xyz")
+        return real(lake_dir, **kwargs)
+
+    class RootToStdout(logging.Handler):
+        """Como o handler da raiz na CLI: escreve no stdout do momento."""
+
+        def emit(self, record: logging.LogRecord) -> None:
+            sys.stdout.write(record.getMessage() + "\n")
+
+    monkeypatch.setattr(engine, "lake_audit", chatty)
+    handler = RootToStdout()
+    logging.getLogger().addHandler(handler)
+    try:
+        result = runner.invoke(
+            app, ["lake", "audit", "--lake", str(corpus.lake), "--json"]
+        )
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+    assert result.exit_code == 0, result.output
+    assert "andamento-xyz" in result.stderr
+    assert json.loads(result.stdout)["ok"] is True
+
+
 def test_build_warns_when_input_has_several_versions(
     corpus, tmp_path: Path, fake_engine
 ) -> None:
