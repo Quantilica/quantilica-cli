@@ -17,14 +17,87 @@ importados quando as funções rodam, como o resto do plugin ``lake``.
 from __future__ import annotations
 
 import json
-import re
-import unicodedata
+import re as re
+import unicodedata as unicodedata
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable as Callable
+from collections.abc import Collection, Sequence
+from collections.abc import Iterable as Iterable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date as date
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING as TYPE_CHECKING
+from typing import Any
+
+from quantilica.cli._lake.contrato_inferencia import (  # noqa: F401
+    _DOMINIOS_BOOL,
+    _casas_decimais,
+    _Inferencia,
+    _inferir_bool,
+    _inferir_data,
+    _inferir_numero,
+    _lista_curta,
+    _separar_sentinelas,
+    _tipar,
+)
+from quantilica.cli._lake.contrato_inferencia import (  # noqa: F401
+    LEGENDAS as LEGENDAS,
+)
+from quantilica.cli._lake.contrato_inferencia import (  # noqa: F401
+    SENTINELAS_SUSPEITAS as SENTINELAS_SUSPEITAS,
+)
+from quantilica.cli._lake.contrato_inferencia import (  # noqa: F401
+    TOLERANCIA as TOLERANCIA,
+)
+from quantilica.cli._lake.contrato_nomes import (  # noqa: F401
+    _PREFIXOS_CODIGO,
+    _PREFIXOS_MEDIDA,
+    _TOKENS_CODIGO,
+    _TOKENS_COMPETENCIA,
+    _TOKENS_DATA,
+    _TOKENS_MONETARIOS,
+    _ascii_minusculo,
+    _chave,
+    _com_sufixo,
+    _desempatar_por_comprimento,
+    _e_medida,
+    _escolher_nome,
+    _indica_codigo,
+    _resolver_nomes,
+    _sugere_competencia,
+    _sugere_data,
+    _sugere_valor,
+    _tokens,
+)
+from quantilica.cli._lake.contrato_valores import (  # noqa: F401
+    _MESES,
+    _RX_AAAAMM,
+    _RX_DEC_PONTO,
+    _RX_DEC_VIRGULA,
+    _RX_DMY,
+    _RX_DMY_TS,
+    _RX_INT,
+    _RX_ISO_TS,
+    _RX_MES_ANO,
+    _RX_MMM_AAAA,
+    _RX_YMD,
+    _RX_YMD8,
+    _ano_plausivel,
+    _data_valida,
+    _fora_do_formato,
+    _ok_aaaamm,
+    _ok_decimal_ponto_ou_inteiro,
+    _ok_decimal_virgula_ou_inteiro,
+    _ok_dmy,
+    _ok_dmy_ts,
+    _ok_inteiro,
+    _ok_iso_ts,
+    _ok_mmm_aaaa,
+    _ok_ymd,
+    _ok_ymd8,
+    _sem_zero_a_esquerda,
+    _tem_fuso,
+)
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -33,8 +106,6 @@ AMOSTRA_PADRAO = 50_000
 """Linhas lidas, no máximo, do Parquet mais recente."""
 MAIOR_ARQUIVO_MB = 256
 """Acima disto o arquivo só é lido por row groups pequenos (nunca inteiro)."""
-TOLERANCIA = 0.001
-"""Fração de valores fora do formato que ainda deixa o tipo ser proposto."""
 MAX_EXTRAS = 3
 """Arquivos além do mais recente lidos para amostrar colunas que ele não tem."""
 MAX_RODAPES = 200
@@ -45,144 +116,6 @@ INT32_MAX = 2**31 - 1
 # Mesma margem de segurança de um intervalo "folgado": só estreita int64 -> int32
 # quando o maior valor observado fica abaixo disto.
 FOLGA_INT32 = 1_000_000_000
-
-# valores que costumam significar "sem dado" (chave: minúsculo e sem espaços)
-SENTINELAS_SUSPEITAS = frozenset(
-    {
-        "-",
-        "--",
-        "*",
-        "**",
-        "***",
-        ".",
-        "...",
-        "x",
-        "n/d",
-        "n/a",
-        "na",
-        "nd",
-        "n.d.",
-        "n.a.",
-        "nan",
-        "null",
-        "none",
-        "s/i",
-        "-9999",
-        "#n/d",
-    }
-)
-
-# legendas de sigilo: num domínio de flag elas o tornam texto (ADR do lake)
-LEGENDAS = frozenset({"x", "*", "**", "***"})
-
-# tokens (do nome atual ou do proposto) que denunciam código ou identificador
-_TOKENS_CODIGO = frozenset(
-    {
-        "cnpj",
-        "cpf",
-        "cep",
-        "cnae",
-        "ncm",
-        "cid",
-        "cnes",
-        "cbo",
-        "codigo",
-        "ibge",
-        "inscricao",
-        "matricula",
-        "telefone",
-        "fone",
-        "protocolo",
-        "identificador",
-        "id",
-    }
-)
-_PREFIXOS_CODIGO = frozenset({"co", "cd", "cod"})  # só como primeira palavra
-_PREFIXOS_MEDIDA = frozenset(
-    {"quantidade", "total", "percentual", "valor", "qt", "qtd", "vl", "pc", "pct"}
-)
-_TOKENS_DATA = frozenset(
-    {
-        "data",
-        "dt",
-        "date",
-        "nascimento",
-        "vencimento",
-        "emissao",
-        "inicio",
-        "fim",
-        "periodo",
-        "referencia",
-        "competencia",
-    }
-)
-_TOKENS_COMPETENCIA = frozenset(
-    {"competencia", "periodo", "referencia", "ref", "anomes", "aaaamm", "mes", "comp"}
-)
-_TOKENS_MONETARIOS = frozenset(
-    {
-        "valor",
-        "vl",
-        "preco",
-        "pu",
-        "saldo",
-        "montante",
-        "receita",
-        "despesa",
-        "custo",
-        "tarifa",
-        "salario",
-        "remuneracao",
-    }
-)
-
-_MESES = {
-    "jan": 1,
-    "fev": 2,
-    "feb": 2,
-    "mar": 3,
-    "abr": 4,
-    "apr": 4,
-    "mai": 5,
-    "may": 5,
-    "jun": 6,
-    "jul": 7,
-    "ago": 8,
-    "aug": 8,
-    "set": 9,
-    "sep": 9,
-    "out": 10,
-    "oct": 10,
-    "nov": 11,
-    "dez": 12,
-    "dec": 12,
-}
-
-# domínios booleanos (valores sem caixa e sem acento) -> (verdadeiro, falso) canônicos
-_DOMINIOS_BOOL: tuple[tuple[frozenset[str], tuple[str, str]], ...] = (
-    (frozenset({"s", "n"}), ("S", "N")),
-    (frozenset({"sim", "nao"}), ("Sim", "Não")),
-    (frozenset({"0", "1"}), ("1", "0")),
-    (frozenset({"true", "false"}), ("true", "false")),
-)
-
-_RX_INT = re.compile(r"^-?\d+$")
-_RX_MES_ANO = re.compile(r"^(0?[1-9]|1[0-2])/\d{4}$")
-_RX_DMY = re.compile(r"^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$")
-_RX_YMD = re.compile(r"^(\d{4})[-/](\d{2})[-/](\d{2})$")
-_RX_YMD8 = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
-_RX_AAAAMM = re.compile(r"^(\d{4})[-/]?(\d{2})$")
-_RX_MMM_AAAA = re.compile(r"^([A-Za-zçÇ]{3})[-/](\d{4})$")
-_RX_ISO_TS = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(:\d{2}(\.\d{1,9})?)?"
-    r"(Z|[+-]\d{2}(:?\d{2})?)?$"
-)
-_RX_DMY_TS = re.compile(
-    r"^(\d{1,2})/(\d{1,2})/(\d{4})[ T](\d{1,2}):(\d{2})(:\d{2})?"
-    r"(Z|[+-]\d{2}(:?\d{2})?)?$"
-)
-_RX_DEC_VIRGULA = re.compile(r"^-?(\d{1,3}(\.\d{3})+|\d+),\d+$")
-_RX_DEC_PONTO = re.compile(r"^-?\d+\.\d+$")
 
 
 # --- modelo -----------------------------------------------------------------------
@@ -272,462 +205,6 @@ class PropostaDataset:
         return sum(1 for c in self.colunas if c.revisar)
 
 
-# --- nomes ------------------------------------------------------------------------
-
-
-def _ascii_minusculo(texto: str) -> str:
-    sem = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode()
-    return sem.lower()
-
-
-def _tokens(nome: str) -> list[str]:
-    return [t for t in re.split(r"[^0-9a-z]+", _ascii_minusculo(nome)) if t]
-
-
-def _e_medida(tokens: Sequence[str]) -> bool:
-    if not tokens:
-        return False
-    if tokens[0] in _PREFIXOS_MEDIDA:
-        return True
-    return tokens[:2] == ["numero", "de"]
-
-
-def _indica_codigo(*nomes: str) -> bool:
-    """Se algum dos nomes diz que a coluna é código ou identificador."""
-    for nome in nomes:
-        tokens = _tokens(nome)
-        if _e_medida(tokens):
-            continue
-        if tokens and tokens[0] in _PREFIXOS_CODIGO:
-            return True
-        if _TOKENS_CODIGO & set(tokens):
-            return True
-    return False
-
-
-def _sugere_data(*nomes: str) -> bool:
-    return any(_TOKENS_DATA & set(_tokens(n)) for n in nomes)
-
-
-def _sugere_competencia(*nomes: str) -> bool:
-    for n in nomes:
-        tokens = set(_tokens(n))
-        if _TOKENS_COMPETENCIA & tokens or {"ano", "mes"} <= tokens:
-            return True
-    return False
-
-
-def _sugere_valor(*nomes: str) -> bool:
-    return any(_TOKENS_MONETARIOS & set(_tokens(n)) for n in nomes)
-
-
-def _escolher_nome(
-    nome_atual: str, valores: Sequence[str | None], nomes_mod: Any
-) -> tuple[str, str, list[str]]:
-    """Nome proposto, o motivo e as dúvidas, a partir do nome atual."""
-    revisar: list[str] = []
-    candidatos = nomes_mod.sugerir_nome_glossario(nome_atual)
-    exatos = [c for c in candidatos if c.exata]
-    if len(exatos) == 1:
-        c = exatos[0]
-        motivo = f"glossário: {nome_atual!r} -> {c.nome}"
-        if nomes_mod.GLOSSARIO[c.nome].proposto:
-            revisar.append(f"{c.nome!r} é nome ainda só proposto no glossário")
-        return c.nome, motivo, revisar
-    if len(exatos) > 1:
-        escolhido = _desempatar_por_comprimento(exatos, valores, nomes_mod)
-        if escolhido is not None:
-            return (
-                escolhido,
-                f"glossário: {nome_atual!r} serve a mais de um conceito; o tamanho "
-                f"fixo dos valores aponta {escolhido}",
-                [f"confirmar o conceito {escolhido!r} (nome ambíguo na fonte)"],
-            )
-        opcoes = " ou ".join(c.nome for c in exatos)
-        revisar.append(f"nome ambíguo no glossário: {opcoes}")
-    nome = nomes_mod.normalizar_nome(nome_atual)
-    motivo = (
-        "mantido" if nome == nome_atual else f"normalizado: {nome_atual!r} -> {nome}"
-    )
-    if candidatos and len(exatos) <= 1:
-        opcoes = " ou ".join(c.nome for c in candidatos)
-        motivo += f" (glossário aproximado, não aplicado: {opcoes})"
-    return nome, motivo, revisar
-
-
-def _desempatar_por_comprimento(
-    candidatos: Iterable[Any], valores: Sequence[str | None], nomes_mod: Any
-) -> str | None:
-    vistos = [v.strip() for v in valores if v is not None and v.strip()]
-    if not vistos:
-        return None
-    ok = []
-    for c in candidatos:
-        tamanho = nomes_mod.GLOSSARIO[c.nome].comprimento
-        if tamanho and all(len(v) == tamanho and v.isdigit() for v in vistos):
-            ok.append(c.nome)
-    return ok[0] if len(ok) == 1 else None
-
-
-def _chave(texto: str) -> str:
-    """Chave de casamento do contrato (sem caixa, acento nem pontuação)."""
-    from quantilica.analytics.lake_nomes import (  # type: ignore[import-not-found]
-        chave_de_casamento,
-    )
-
-    return chave_de_casamento(texto)
-
-
-def _com_sufixo(base: str, n: int) -> str:
-    sufixo = f"_{n}"
-    return base[: 63 - len(sufixo)] + sufixo
-
-
-def _resolver_nomes(colunas: list[ColunaProposta], nomes_mod: Any) -> None:
-    """Garante nomes válidos e distintos (inclusive pela chave de casamento)."""
-    usadas: dict[str, str] = {}  # chave -> nome da coluna dona
-    for c in colunas:
-        if any(p.erro for p in nomes_mod.verificar_nome(c.nome)):
-            novo = (
-                "limites_" + c.nome[len("bbox_") :]
-                if c.nome.startswith("bbox_")
-                else nomes_mod.normalizar_nome(c.nome.lstrip("_") or c.nome_atual)
-            )
-            c.motivos.append(f"nome {c.nome!r} é reservado ou inválido; usei {novo!r}")
-            c.revisar.append("nome trocado por conflito com nome reservado")
-            c.nome = novo
-        base, n = c.nome, 1
-        while _chave(c.nome) in usadas:
-            n += 1
-            c.nome = _com_sufixo(base, n)
-        if c.nome != base:
-            c.revisar.append(
-                f"nome {base!r} já usado por {usadas[_chave(base)]!r}; "
-                f"desambiguado como {c.nome!r}"
-            )
-        usadas[_chave(c.nome)] = c.nome
-    for c in colunas:
-        if c.nome_atual == c.nome:
-            continue
-        chave_atual = _chave(c.nome_atual)
-        dono = usadas.get(chave_atual)
-        if dono is not None and dono != c.nome:
-            c.revisar.append(
-                f"o nome atual {c.nome_atual!r} casaria também com {dono!r}: "
-                "não foi listado em nome_na_fonte"
-            )
-            continue
-        usadas[chave_atual] = c.nome
-        c.nome_na_fonte = [c.nome_atual]
-    for c in colunas:
-        c.nome_na_fonte += [v for v in c.variantes if v not in c.nome_na_fonte]
-
-
-# --- inferência sobre texto -------------------------------------------------------
-
-
-def _data_valida(ano: int, mes: int, dia: int) -> bool:
-    try:
-        date(ano, mes, dia)
-    except ValueError:
-        return False
-    return True
-
-
-def _ano_plausivel(ano: int) -> bool:
-    return 1900 <= ano <= 2100
-
-
-def _ok_dmy(v: str) -> bool:
-    m = _RX_DMY.match(v)
-    return bool(m) and _data_valida(int(m[3]), int(m[2]), int(m[1]))
-
-
-def _ok_ymd(v: str) -> bool:
-    m = _RX_YMD.match(v)
-    return bool(m) and _data_valida(int(m[1]), int(m[2]), int(m[3]))
-
-
-def _ok_ymd8(v: str) -> bool:
-    m = _RX_YMD8.match(v)
-    return (
-        bool(m)
-        and _ano_plausivel(int(m[1]))
-        and _data_valida(int(m[1]), int(m[2]), int(m[3]))
-    )
-
-
-def _ok_aaaamm(v: str) -> bool:
-    m = _RX_AAAAMM.match(v)
-    return bool(m) and _ano_plausivel(int(m[1])) and 1 <= int(m[2]) <= 12
-
-
-def _ok_mmm_aaaa(v: str) -> bool:
-    m = _RX_MMM_AAAA.match(v)
-    return bool(m) and _ascii_minusculo(m[1]) in _MESES
-
-
-def _ok_iso_ts(v: str) -> bool:
-    m = _RX_ISO_TS.match(v)
-    return (
-        bool(m)
-        and _data_valida(int(m[1]), int(m[2]), int(m[3]))
-        and int(m[4]) < 24
-        and int(m[5]) < 60
-    )
-
-
-def _ok_dmy_ts(v: str) -> bool:
-    m = _RX_DMY_TS.match(v)
-    return (
-        bool(m)
-        and _data_valida(int(m[3]), int(m[2]), int(m[1]))
-        and int(m[4]) < 24
-        and int(m[5]) < 60
-    )
-
-
-def _tem_fuso(v: str) -> bool:
-    return bool(re.search(r"(Z|[+-]\d{2}(:?\d{2})?)$", v)) and not re.search(
-        r"^\d{1,2}/\d{1,2}/\d{4}[ T]\d{1,2}:\d{2}(:\d{2})?$", v
-    )
-
-
-def _sem_zero_a_esquerda(v: str) -> bool:
-    digitos = v.lstrip("-")
-    return not (len(digitos) > 1 and digitos.startswith("0"))
-
-
-def _ok_inteiro(v: str) -> bool:
-    return bool(_RX_INT.match(v)) and _sem_zero_a_esquerda(v)
-
-
-def _ok_decimal_virgula_ou_inteiro(v: str) -> bool:
-    if _RX_DEC_VIRGULA.match(v):
-        return _sem_zero_a_esquerda(v.split(",")[0].replace(".", ""))
-    return _ok_inteiro(v)
-
-
-def _ok_decimal_ponto_ou_inteiro(v: str) -> bool:
-    if _RX_DEC_PONTO.match(v):
-        return _sem_zero_a_esquerda(v.split(".")[0])
-    return _ok_inteiro(v)
-
-
-def _fora_do_formato(
-    cont: Counter[str], ok: Callable[[str], bool]
-) -> tuple[float, list[str]]:
-    """Fração dos valores que ``ok`` recusa e até 3 exemplos (os mais comuns)."""
-    total = sum(cont.values())
-    ruins = [(v, c) for v, c in cont.items() if not ok(v)]
-    n_ruins = sum(c for _, c in ruins)
-    ruins.sort(key=lambda p: (-p[1], p[0]))
-    exemplos = [v for v, _ in ruins[:3]]
-    return (n_ruins / total if total else 1.0), exemplos
-
-
-@dataclass
-class _Inferencia:
-    tipo: str
-    formato: str | None = None
-    verdadeiro: list[str] = field(default_factory=list)
-    falso: list[str] = field(default_factory=list)
-    separador_decimal: str | None = None
-    motivo: str = ""
-    revisar: list[str] = field(default_factory=list)
-
-
-def _lista_curta(valores: Iterable[str], limite: int = 3) -> str:
-    amostra = list(valores)[:limite]
-    return ", ".join(repr(v)[:40] for v in amostra)
-
-
-def _inferir_bool(cont: Counter[str]) -> _Inferencia | None:
-    dominio = {_ascii_minusculo(v): v for v in cont}
-    chaves = set(dominio)
-    for conjunto, (canon_v, canon_f) in _DOMINIOS_BOOL:
-        if not chaves <= conjunto:
-            continue
-        if conjunto == {"0", "1"} and len(chaves) < 2:
-            return None  # um 0/1 sozinho é número, não flag
-        vistos = {v for v in cont}
-        verdadeiros = [
-            v for v in vistos if _ascii_minusculo(v) == _ascii_minusculo(canon_v)
-        ]
-        falsos = [v for v in vistos if _ascii_minusculo(v) == _ascii_minusculo(canon_f)]
-        verdadeiro = sorted(set(verdadeiros) | {canon_v})
-        falso = sorted(set(falsos) | {canon_f})
-        revisar = []
-        if len(chaves) == 1:
-            revisar.append(
-                "só um valor do domínio apareceu na amostra; confirmar que é flag"
-            )
-        return _Inferencia(
-            "bool",
-            verdadeiro=verdadeiro,
-            falso=falso,
-            motivo=f"domínio {sorted(chaves)} é de flag ({canon_v}/{canon_f})",
-            revisar=revisar,
-        )
-    return None
-
-
-def _inferir_data(
-    cont: Counter[str], nome_atual: str, nome: str, esperado: frozenset[str] | None
-) -> _Inferencia | None:
-    candidatos: list[tuple[str, Callable[[str], bool], str]] = [
-        ("dmy", _ok_dmy, "DD/MM/AAAA"),
-        ("ymd", _ok_ymd, "AAAA-MM-DD"),
-    ]
-    if _sugere_data(nome_atual, nome) or (esperado and "date" in esperado):
-        candidatos.append(("ymd", _ok_ymd8, "AAAAMMDD"))
-    if _sugere_competencia(nome_atual, nome) or (esperado and "date" in esperado):
-        candidatos.append(("aaaamm", _ok_aaaamm, "AAAAMM"))
-    candidatos.append(("mmm-aaaa", _ok_mmm_aaaa, "Mmm-AAAA"))
-    for formato, ok, descricao in candidatos:
-        frac, exemplos = _fora_do_formato(cont, ok)
-        if frac <= TOLERANCIA:
-            revisar = []
-            if frac > 0:
-                revisar.append(
-                    f"{frac:.2%} dos valores da amostra fora de {descricao} "
-                    f"(ex.: {_lista_curta(exemplos)})"
-                )
-            if formato == "aaaamm" or descricao == "AAAAMMDD":
-                revisar.append(f"confirmar que {descricao} é data e não código")
-            return _Inferencia(
-                "date",
-                formato=formato,
-                motivo=f"data no formato {descricao} (formato {formato!r})",
-                revisar=revisar,
-            )
-    frac, _ = _fora_do_formato(cont, lambda v: bool(_RX_MES_ANO.match(v)))
-    if frac <= TOLERANCIA:
-        return _Inferencia(
-            "string",
-            motivo="mês/ano (MM/AAAA): o contrato ainda não tem parser para ele",
-            revisar=[
-                "formato MM/AAAA sem parser (dmy, ymd, aaaamm, mmm-aaaa, "
-                "serial_excel): mantido como texto; precisa de um parser novo "
-                "ou de tratamento no conversor"
-            ],
-        )
-    for ok, formato in ((_ok_iso_ts, "iso"), (_ok_dmy_ts, "dmy_hms")):
-        frac, exemplos = _fora_do_formato(cont, ok)
-        if frac <= TOLERANCIA:
-            com_fuso = any(_tem_fuso(v) for v in cont)
-            tipo = "timestamp_utc" if com_fuso else "timestamp"
-            revisar = [
-                "instante com fuso: será convertido para UTC"
-                if com_fuso
-                else "instante sem fuso: documentar como horário de Brasília"
-            ]
-            if frac > 0:
-                revisar.append(
-                    f"{frac:.2%} dos valores fora do formato (ex.: "
-                    f"{_lista_curta(exemplos)})"
-                )
-            return _Inferencia(
-                tipo,
-                formato=formato,
-                motivo=f"instante no formato {formato!r}",
-                revisar=revisar,
-            )
-    return None
-
-
-def _casas_decimais(valores: Iterable[str], sep: str) -> set[int]:
-    return {len(v.split(sep)[1]) for v in valores if sep in v}
-
-
-def _inferir_numero(
-    cont: Counter[str], nome_atual: str, nome: str
-) -> _Inferencia | None:
-    """Inteiro, float64 ou decimal(p,s); ``None`` se não é número."""
-    frac_int, ex_int = _fora_do_formato(cont, _ok_inteiro)
-    if frac_int <= TOLERANCIA:
-        validos = [v for v in cont if _ok_inteiro(v)]
-        digitos = max(len(v.lstrip("-")) for v in validos)
-        tamanhos = {len(v.lstrip("-")) for v in validos}
-        if len(tamanhos) == 1 and digitos >= 5 and sum(cont.values()) >= 2:
-            return None  # tamanho fixo de 5+ dígitos: parece código
-        tipo = "int32" if digitos <= 9 else "int64"
-        revisar = []
-        if frac_int > 0:
-            revisar.append(
-                f"{frac_int:.2%} dos valores da amostra não são inteiros "
-                f"(ex.: {_lista_curta(ex_int)})"
-            )
-        return _Inferencia(
-            tipo,
-            motivo=f"inteiros sem zero à esquerda (até {digitos} dígitos) -> {tipo}",
-            revisar=revisar,
-        )
-    ruim_v, ex_v = _fora_do_formato(cont, _ok_decimal_virgula_ou_inteiro)
-    ruim_p, ex_p = _fora_do_formato(cont, _ok_decimal_ponto_ou_inteiro)
-    tem_virgula = any(_RX_DEC_VIRGULA.match(v) for v in cont)
-    tem_ponto = any(_RX_DEC_PONTO.match(v) for v in cont)
-    if ruim_v <= TOLERANCIA and tem_virgula and not tem_ponto:
-        sep, exemplos, frac = ",", ex_v, ruim_v
-    elif ruim_p <= TOLERANCIA and tem_ponto and not tem_virgula:
-        sep, exemplos, frac = ".", ex_p, ruim_p
-    else:
-        return None
-    revisar = []
-    if frac > 0:
-        revisar.append(
-            f"{frac:.2%} dos valores fora do formato numérico "
-            f"(ex.: {_lista_curta(exemplos)})"
-        )
-    if sep == ",":
-        revisar.append(
-            "separador decimal vírgula (milhar com ponto): confirmar na fonte"
-        )
-    casas = _casas_decimais(
-        (v for v in cont if _RX_DEC_VIRGULA.match(v) or _RX_DEC_PONTO.match(v)), sep
-    )
-    if _sugere_valor(nome_atual, nome) and len(casas) == 1 and max(casas) <= 4:
-        n = max(casas)
-        inteiros = max(len(v.lstrip("-").split(sep)[0].replace(".", "")) for v in cont)
-        p = max(18, inteiros + n)
-        revisar.append(
-            f"valor monetário com {n} casa(s) fixas: proposto decimal({p},{n}) "
-            "em vez de float64; conferir a exatidão exigida"
-        )
-        return _Inferencia(
-            f"decimal({p},{n})",
-            separador_decimal=sep,
-            motivo=f"decimais ({sep!r}) com {n} casa(s) fixas em nome de valor",
-            revisar=revisar,
-        )
-    return _Inferencia(
-        "float64",
-        separador_decimal=sep,
-        motivo=f"decimais com separador {sep!r} -> float64",
-        revisar=revisar,
-    )
-
-
-def _separar_sentinelas(
-    valores: Sequence[str | None],
-) -> tuple[Counter[str], dict[str, int], int]:
-    """Valores não vazios, os suspeitos de sentinela (com a contagem) e o total."""
-    total = len(valores)
-    cont: Counter[str] = Counter()
-    for v in valores:
-        if v is None:
-            continue
-        s = v.strip()
-        if s:
-            cont[s] += 1
-    suspeitos = {
-        v: c
-        for v, c in cont.items()
-        if _ascii_minusculo(v) in SENTINELAS_SUSPEITAS and c / max(total, 1) >= 0.001
-    }
-    return cont, suspeitos, total
-
-
 def inferir_texto(
     valores: Sequence[str | None],
     nome_atual: str,
@@ -798,30 +275,6 @@ def inferir_texto(
             "mantido como texto"
         )
     return inf, []
-
-
-def _tipar(
-    cont: Counter[str],
-    nome_atual: str,
-    nome: str,
-    esperado: frozenset[str] | None,
-    codigo: bool,
-) -> _Inferencia | None:
-    """Primeiro tipo cujo teste a amostra passa; ``None`` é texto."""
-    if not codigo:
-        # datas ficam antes de bool e inteiro: AAAAMMDD e AAAAMM são só dígitos
-        inf = _inferir_data(cont, nome_atual, nome, esperado)
-        if inf is not None:
-            return inf
-        medida = _e_medida(_tokens(nome)) or _e_medida(_tokens(nome_atual))
-        inf = None if medida else _inferir_bool(cont)
-        if inf is not None:
-            return inf
-        return _inferir_numero(cont, nome_atual, nome)
-    # código: só a data explícita (com separadores) ainda pode ser tipada
-    if _sugere_data(nome_atual, nome):
-        return _inferir_data(cont, nome_atual, nome, esperado)
-    return None
 
 
 # --- colunas já tipadas no Parquet ------------------------------------------------
