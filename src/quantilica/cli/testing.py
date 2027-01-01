@@ -108,8 +108,8 @@ _SYNC_SINONIMOS = {"threads": "workers", "jobs": "workers", "dryrun": "dry_run"}
 class Problem(str):
     """A mensagem de um problema, com a ``key`` que o identifica.
 
-    A chave (``sync.threads``, ``conversor.datasets``, ``download_entry``) é o
-    que se declara em :attr:`ProtocolTests.known_deviations`.
+    A chave (``sync.threads``, ``conversor.datasets``, ``download_entry.force``) é
+    o que se declara em :attr:`ProtocolTests.known_deviations`.
     """
 
     key: str
@@ -230,10 +230,24 @@ def _chamada(
         except TypeError as exc:
             detalhe = f" com {extra[0]}=" if extra else ""
             mensagem = f"{onde}: não aceita a chamada do host{detalhe}: {exc}"
-            problemas.append(Problem(onde, mensagem))
+            chave = ".".join((onde, *extra))
+            problemas.append(Problem(chave, mensagem))
             if not extra:
                 break
     return problemas
+
+
+def _gancho_parecido(nome: str, ganchos: list[str]) -> str | None:
+    """O gancho que ``nome`` provavelmente queria ser, se algum."""
+
+    def normal(texto: str) -> str:
+        return texto.replace("_", "").lower().replace("entries", "entry")
+
+    for gancho in ganchos:
+        if normal(nome) == normal(gancho):
+            return gancho
+    achado = difflib.get_close_matches(nome, ganchos, 1, _SEMELHANCA_GANCHO)
+    return achado[0] if achado else None
 
 
 def _nomes_quase_certos(app: FetcherApp) -> list[str]:
@@ -249,9 +263,9 @@ def _nomes_quase_certos(app: FetcherApp) -> list[str]:
     for nome in sorted(proprios):
         if nome.startswith("__") or nome in ganchos or hasattr(FetcherApp, nome):
             continue
-        achado = difflib.get_close_matches(nome, ganchos, 1, _SEMELHANCA_GANCHO)
-        if achado:
-            mensagem = f"{nome!r}: o host não chama esse nome; seria {achado[0]!r}?"
+        certo = _gancho_parecido(nome, ganchos)
+        if certo:
+            mensagem = f"{nome!r}: o host não chama esse nome; seria {certo!r}?"
             problemas.append(Problem(nome, mensagem))
     return problemas
 
@@ -340,16 +354,23 @@ class ProtocolTests:
     def _conversor(self) -> list[str]:
         if self.converter_attr is None:
             return []
-        return check_converter(getattr(self._plugin(), self.converter_attr))
+        conversor = getattr(self._plugin(), self.converter_attr, None)
+        assert conversor is not None, (
+            f"o plugin não tem {self.converter_attr!r}; se o coletor não converte, "
+            "declare converter_attr = None"
+        )
+        return check_converter(conversor)
 
     def _catalogo(self) -> list[str]:
         return check_catalog(self.entries(), extra_keys=self.extra_keys)
 
     def _reprova(self, problemas: list[str]) -> None:
+        # Sem chave (um ``str`` comum), não há desvio que o cubra: reprova.
+        chaves = [(p, getattr(p, "key", None)) for p in problemas]
         novos = [
-            f"{p} [chave: {p.key}]"
-            for p in problemas
-            if isinstance(p, Problem) and p.key not in self.known_deviations
+            f"{p} [chave: {chave}]"
+            for p, chave in chaves
+            if chave not in self.known_deviations
         ]
         assert not novos, "\n".join(novos)
 

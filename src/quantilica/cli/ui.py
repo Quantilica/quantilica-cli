@@ -14,6 +14,8 @@ import logging
 import threading
 from collections.abc import Callable, Generator
 
+import typer
+
 try:
     from rich.console import Console
     from rich.logging import RichHandler
@@ -199,8 +201,9 @@ def graceful_executor(
 ) -> Generator[concurrent.futures.ThreadPoolExecutor, None, None]:
     """ThreadPoolExecutor that leaves no work running in the background.
 
-    ``KeyboardInterrupt`` and ``SystemExit`` cancel what is pending. Any other
-    error inside the block is raised only after the pending work finishes.
+    An interruption (``KeyboardInterrupt``, ``SystemExit``, or the ``typer.Exit``
+    the host raises on Ctrl-C) cancels what is pending. Any other error inside the
+    block is raised only after the pending work finishes.
 
     Args:
         max_workers: Maximum number of threads in the pool.
@@ -214,11 +217,13 @@ def graceful_executor(
     try:
         try:
             yield executor
+        except (typer.Exit, typer.Abort):
+            raise
         except Exception:
             executor.shutdown(wait=True)
             raise
         executor.shutdown(wait=True)
-    except (KeyboardInterrupt, SystemExit):
+    except (KeyboardInterrupt, SystemExit, typer.Exit, typer.Abort):
         # SystemExit: o SIGTERM do --summary-json; sem cancelar, as entradas
         # pendentes continuariam baixando até o fim depois do sinal.
         executor.shutdown(wait=False, cancel_futures=True)

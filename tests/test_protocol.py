@@ -218,3 +218,35 @@ def test_desvio_declarado_passa_e_o_resto_continua(monkeypatch) -> None:
 def test_desvio_sobrando_ou_sem_motivo_acusa(monkeypatch, desvios) -> None:
     with pytest.raises(AssertionError):
         _protocolo(monkeypatch, desvios).test_protocolo_desvios()
+
+
+@pytest.mark.parametrize("nome", ["check_entries", "download_entries", "checkEntry"])
+def test_gancho_no_plural_ou_em_camel_case(nome: str) -> None:
+    classe = type("Plural", (FetcherApp,), {nome: lambda self, *a, **k: None})
+    [problema] = check_collector(_app(classe))
+    assert repr(nome) in problema
+
+
+def test_desvio_de_um_parametro_nao_cobre_o_gancho_inteiro() -> None:
+    def chaves(gancho) -> list[str]:
+        classe = type("Torto", (FetcherApp,), {"download_entry": gancho})
+        return [p.key for p in check_collector(_app(classe))]  # type: ignore[attr-defined]
+
+    sem_force = chaves(lambda self, entry, output_dir, *, progress=None: None)
+    assert sem_force == ["download_entry.force"]
+    assert chaves(lambda self: None) == ["download_entry"]
+
+
+def test_problema_sem_chave_reprova(monkeypatch) -> None:
+    kit = _protocolo(monkeypatch, {"sync.threads": "x"})
+    with pytest.raises(AssertionError, match="texto solto"):
+        kit._reprova(["texto solto"])
+
+
+def test_plugin_sem_conversor_diz_o_que_declarar(monkeypatch) -> None:
+    kit = _protocolo(monkeypatch, {})
+    monkeypatch.delattr(sys.modules["fake_fetcher.plugin"], "convert")
+    with pytest.raises(AssertionError, match="converter_attr = None"):
+        kit.test_protocolo_conversor()
+    kit.converter_attr = None  # type: ignore[misc]
+    kit.test_protocolo_conversor()
