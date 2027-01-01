@@ -208,3 +208,17 @@ def test_list_convert_pipeline_archive_backfill(
     assert (codigo, "Arquivo criado em" in saida) == (0, True)
     codigo, saida = _roda(fetcher, "backfill")
     assert (codigo, "(2 unidades)" in saida) == (0, True)
+
+
+def test_os_ganchos_ficam_na_propria_classe() -> None:
+    """Coletores leem ``vars(FetcherApp)`` e apagam ganchos dela nos testes."""
+    assert FetcherApp.__mro__ == (FetcherApp, object)
+    assert {
+        "_download_file",
+        "check_datasets",
+        "check_entry",
+        "download_datasets",
+        "download_entry",
+        "download_skip_reason",
+        "entry_from_plan",
+    } <= set(vars(FetcherApp))
