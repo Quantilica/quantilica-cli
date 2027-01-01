@@ -7,6 +7,10 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+### Alterado
+
+- O código de `quantilica.cli.sdk` foi dividido em módulos por assunto (pacote interno `quantilica.cli._sdk`). `FetcherApp` e os nomes do pacote continuam sendo importados de `quantilica.cli.sdk`; nomes da biblioteca padrão e do Rich que só vazavam pelo módulo deixam de estar lá.
+
 ### Corrigido
 
 - `download_datasets` paralelo: `self.client` era trocado no objeto compartilhado pelas threads, e uma podia ler o cliente de outra. Cada thread passa a enxergar o seu; fora delas o app mantém o cliente dele.

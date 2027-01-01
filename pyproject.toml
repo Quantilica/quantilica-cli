@@ -125,7 +125,14 @@ max-statements = 80
 [tool.ruff.lint.per-file-ignores]
 "src/quantilica/cli/sources.py" = ["E501"]
 "src/quantilica/cli/cli.py" = ["E501"]
-"src/quantilica/cli/sdk.py" = ["E501", "C901", "PLR0915", "PLR0912", "PLR0913"]
+# O SDK dos coletores: as exceções do antigo ``sdk.py`` seguem o código movido.
+"src/quantilica/cli/sdk.py" = ["E501", "PLR0913"]
+"src/quantilica/cli/_sdk/check.py" = ["E501", "C901", "PLR0915", "PLR0912", "PLR0913"]
+"src/quantilica/cli/_sdk/commands.py" = ["E501", "C901"]
+"src/quantilica/cli/_sdk/convert.py" = ["E501"]
+"src/quantilica/cli/_sdk/download.py" = ["E501", "C901", "PLR0913"]
+"src/quantilica/cli/_sdk/probe.py" = ["E501"]
+"src/quantilica/cli/_sdk/sync.py" = ["E501", "C901", "PLR0915", "PLR0912", "PLR0913"]
 "tests/*" = ["E501"]
 # >>> teto de complexidade (gerado por infra/ruff_teto.py; não editar à mão)
 # Lista congelada em 23/12/2026: cada arquivo abaixo já violava, nesse dia, a(s) regra(s)
