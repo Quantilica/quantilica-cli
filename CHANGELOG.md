@@ -21,6 +21,7 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 ### Corrigido
 
 - `download_datasets` paralelo: `self.client` era trocado no objeto compartilhado pelas threads, e uma podia ler o cliente de outra. Cada thread passa a enxergar o seu; fora delas o app mantém o cliente dele. Antes, depois de um Ctrl-C o app também podia ficar com o cliente de uma thread.
+- `ui.graceful_executor`: um erro dentro do bloco saía na hora e deixava os downloads pendentes rodando em segundo plano. Agora ele só sai depois que eles terminam.
 
 ## [0.40.0] - 2027-01-01
 

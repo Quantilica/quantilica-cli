@@ -197,7 +197,10 @@ class ProgressPool:
 def graceful_executor(
     max_workers: int,
 ) -> Generator[concurrent.futures.ThreadPoolExecutor, None, None]:
-    """ThreadPoolExecutor that cancels futures and shuts down on KeyboardInterrupt.
+    """ThreadPoolExecutor that leaves no work running in the background.
+
+    ``KeyboardInterrupt`` and ``SystemExit`` cancel what is pending. Any other
+    error inside the block is raised only after the pending work finishes.
 
     Args:
         max_workers: Maximum number of threads in the pool.
@@ -209,7 +212,11 @@ def graceful_executor(
     # Python 3.9+ supports cancel_futures=True, which automatically
     # cancels pending futures during shutdown.
     try:
-        yield executor
+        try:
+            yield executor
+        except Exception:
+            executor.shutdown(wait=True)
+            raise
         executor.shutdown(wait=True)
     except (KeyboardInterrupt, SystemExit):
         # SystemExit: o SIGTERM do --summary-json; sem cancelar, as entradas
