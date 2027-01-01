@@ -1362,6 +1362,8 @@ def rotular(
     Código sem rótulo fica com rótulo nulo, e o comando informa quantos por
     coluna. `posicao`/`tamanho` do vínculo valem quando só parte do valor é o
     código (sem `tamanho`, vale o comprimento máximo do código da tabela).
+    Coluna cujo código muda de sentido com o tempo (dataset `dominio-epocas`) usa a
+    tabela do ano (ou da competência) da linha; período sem tabela fica sem rótulo.
     O lake só é lido. Exige o extra `lake`.
 
     Exemplo: quantilica lake rotular datasus sim-do -p ano=2022 -c sexo -o do.csv
@@ -1433,8 +1435,7 @@ def rotular(
         marca = "[yellow]" if sem else "[dim]"
         err_console.print(
             f"{marca}{escape(vinculo.nome_rotulo)}: {sem} de {total} códigos sem "
-            f"rótulo ({escape(vinculo.dominio_dataset)}/"
-            f"{escape(vinculo.dominio_tabela)})[/]",
+            f"rótulo ({escape(vinculo.alvo)})[/]",
             highlight=False,
         )
 
