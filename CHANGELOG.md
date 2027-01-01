@@ -5,6 +5,12 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Corrigido
+
+- `download_datasets` paralelo: `self.client` era trocado no objeto compartilhado pelas threads, e uma podia ler o cliente de outra. Cada thread passa a enxergar o seu; fora delas o app mantém o cliente dele.
+
 ## [0.40.0] - 2027-01-01
 
 ### Adicionado

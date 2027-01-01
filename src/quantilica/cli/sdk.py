@@ -986,6 +986,8 @@ class FetcherApp:
         # "-fetcher" (comportamento histórico).
         self.source_id = source_id or name.replace("-fetcher", "")
         self.default_output = default_output or Path(f"/data/{self.source_id}")
+        # Cliente de cada thread de um ``download_datasets`` (ver ``client``).
+        self._client_local = threading.local()
         self.client = client or default_client()
         self.freshness_policy = freshness_policy
         self.info_declared = info is not None
@@ -1026,6 +1028,17 @@ class FetcherApp:
         self.app.fetcher_app = self  # type: ignore[attr-defined]
         if build_default_commands:
             self._build_commands()
+
+    @property
+    def client(self) -> HttpClient | FtpClient:
+        """O cliente do app; numa thread de ``download_datasets``, o dela."""
+        local = getattr(self._client_local, "client", None)
+        return self._client if local is None else local
+
+    @client.setter
+    def client(self, value: HttpClient | FtpClient) -> None:
+        self._client = value
+        self._client_local.client = None
 
     def attach_command(
         self,
@@ -2334,7 +2347,7 @@ class FetcherApp:
         # Pooling por worker: cada thread mantém seu HttpClient com keep-alive.
         thread_local = threading.local()
         _worker_clients: list[HttpClient] = []
-        # O client do app, antes de qualquer troca por um client de thread.
+        # O client do app (ou o da thread que chamou).
         base_client = self.client
 
         def _get_worker_client() -> HttpClient | FtpClient:
@@ -2349,9 +2362,9 @@ class FetcherApp:
             return thread_local.client  # type: ignore[return-value]
 
         def _worker(entry: dict[str, Any]) -> bool:
-            # Troca temporária do client para o da thread (com pooling).
-            worker_client = _get_worker_client()
-            self.client = worker_client  # type: ignore[assignment]
+            # ``self.client`` passa a ser o desta thread (com pooling); as outras
+            # e o app não veem a troca.
+            self._client_local.client = _get_worker_client()
             try:
                 eid = entry.get("id", "unknown")
                 with pool.acquire(description=f"[cyan]{eid}[/cyan]") as cb:
@@ -2388,6 +2401,8 @@ class FetcherApp:
                 stats.failed()
                 errors.append((entry.get("id", "unknown"), str(exc)))
                 return False
+            finally:
+                self._client_local.client = None
 
         with graceful_executor(max_workers=workers) as executor:
             try:
@@ -2407,9 +2422,6 @@ class FetcherApp:
                 console.print("\n[yellow]Interrompido.[/yellow]")
                 raise typer.Exit(130) from None
             finally:
-                # Devolve o client do app: as threads o trocam pelo seu e, com
-                # a troca por thread, o "anterior" de uma pode ser o de outra.
-                self.client = base_client
                 for c in _worker_clients:
                     with contextlib.suppress(Exception):
                         c.close()
