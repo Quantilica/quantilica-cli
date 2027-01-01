@@ -472,7 +472,7 @@ def download_datasets(
     def _worker(entry: dict[str, Any]) -> bool:
         # ``self.client`` passa a ser o desta thread (com pooling); as outras
         # e o app não veem a troca.
-        self._client_local.client = _get_worker_client()
+        self._thread_state().client = _get_worker_client()
         try:
             eid = entry.get("id", "unknown")
             with pool.acquire(description=f"[cyan]{eid}[/cyan]") as cb:
@@ -508,7 +508,7 @@ def download_datasets(
             errors.append((entry.get("id", "unknown"), str(exc)))
             return False
         finally:
-            self._client_local.client = None
+            del self._thread_state().client
 
     with graceful_executor(max_workers=workers) as executor:
         try:

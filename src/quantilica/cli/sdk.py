@@ -112,6 +112,9 @@ logger = get_logger("quantilica.cli.sdk")
 # Espera-base entre tentativas da sonda Range (lida daqui pelo _sdk.check).
 _PROBE_BACKOFF_S = 1.0
 
+# ``client`` apagado (ver ``FetcherApp.client``).
+_NO_CLIENT: Any = object()
+
 
 __all__ = [
     "EXIT_SYNC_PARTIAL",
@@ -281,8 +284,6 @@ class FetcherApp:
         # "-fetcher" (comportamento histórico).
         self.source_id = source_id or name.replace("-fetcher", "")
         self.default_output = default_output or Path(f"/data/{self.source_id}")
-        # Cliente de cada thread de um ``download_datasets`` (ver ``client``).
-        self._client_local = threading.local()
         self.client = client or default_client()
         self.freshness_policy = freshness_policy
         self.info_declared = info is not None
@@ -324,16 +325,43 @@ class FetcherApp:
         if build_default_commands:
             self._build_commands()
 
+    # ``client`` se comporta como um atributo comum, com um valor por thread nas
+    # threads de ``download_datasets``: atribuir e apagar ali só vale para elas.
+    # Não depende do ``__init__``: subclasses atribuem antes dele e testes criam
+    # o app com ``__new__``.
+    def _thread_state(self) -> threading.local:
+        # ``dict.setdefault`` é atômico: duas threads recebem o mesmo objeto.
+        return self.__dict__.setdefault("_client_local", threading.local())
+
     @property
     def client(self) -> HttpClient | FtpClient:
         """O cliente do app; numa thread de ``download_datasets``, o dela."""
-        local = getattr(self._client_local, "client", None)
-        return self._client if local is None else local
+        local = self._thread_state()
+        value = getattr(local, "client", self.__dict__.get("_client", _NO_CLIENT))
+        if value is _NO_CLIENT:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute 'client'"
+            )
+        return value
 
     @client.setter
     def client(self, value: HttpClient | FtpClient) -> None:
-        self._client = value
-        self._client_local.client = None
+        local = self._thread_state()
+        if hasattr(local, "client"):
+            local.client = value
+        else:
+            self._client = value
+
+    @client.deleter
+    def client(self) -> None:
+        # Como num atributo comum, o valor some (``mock.patch.object`` conta com
+        # isso para repor o anterior).
+        _ = self.client
+        local = self._thread_state()
+        if hasattr(local, "client"):
+            local.client = _NO_CLIENT
+        else:
+            del self._client
 
     def attach_command(
         self,

@@ -27,6 +27,7 @@ from quantilica.cli.protocol import CatalogEntry
 from quantilica.cli.sdk import FetcherApp
 
 __all__ = [
+    "Problem",
     "ProtocolTests",
     "check_catalog",
     "check_collector",
@@ -61,16 +62,28 @@ _CONVERSOR_SINONIMOS = {
     "if_older": "if_converter_older",
 }
 
-# Como o host chama cada gancho: (posicionais, nomeados que sempre ou às vezes vão).
-_GANCHOS: dict[str, tuple[int, tuple[str, ...]]] = {
-    "check_datasets": (2, ("workers",)),
-    "check_entry": (2, ()),
-    "download_datasets": (2, ("workers", "force")),
-    "download_entry": (2, ("progress", "force")),
-    "download_skip_reason": (2, ()),
-    "entry_from_plan": (1, ()),
-    "_download_file": (2, ("progress", "force")),
+# Como o host chama cada gancho: (quantos posicionais, nomeados que vão sempre,
+# nomeados que só vão às vezes).
+_GANCHOS: dict[str, tuple[int, tuple[str, ...], tuple[str, ...]]] = {
+    "check_datasets": (2, (), ("workers",)),
+    "check_entry": (2, (), ()),
+    "download_datasets": (2, (), ("workers", "force")),
+    "download_entry": (2, (), ("progress", "force")),
+    "download_skip_reason": (2, (), ()),
+    "entry_from_plan": (1, (), ()),
+    "_download_file": (2, (), ("progress", "force")),
+    "_entry_output": (4, (), ()),
+    "_run_sync": (
+        1,
+        ("groups", "output", "dry_run", "workers", "from_plan", "force"),
+        (),
+    ),
+    "_safe_head_date": (1, (), ()),
 }
+# Atributos do app (e não métodos da classe) que o host também chama.
+_ATRIBUTOS = ("list_datasets", "path_builder")
+# Quão parecido um nome do coletor precisa ser para ser tomado por um gancho.
+_SEMELHANCA_GANCHO = 0.9
 # Nomeados do ``_download_file`` que só vão a quem os declara.
 _ARQUIVO = (
     "dataset_id",
@@ -90,6 +103,21 @@ _ARQUIVO_SINONIMOS = {
 # Nomeados que o ``pipeline`` só passa ao ``sync`` que os declara.
 _SYNC = ("dry_run", "summary_json", "verbose", "workers")
 _SYNC_SINONIMOS = {"threads": "workers", "jobs": "workers", "dryrun": "dry_run"}
+
+
+class Problem(str):
+    """A mensagem de um problema, com a ``key`` que o identifica.
+
+    A chave (``sync.threads``, ``conversor.datasets``, ``download_entry``) é o
+    que se declara em :attr:`ProtocolTests.known_deviations`.
+    """
+
+    key: str
+
+    def __new__(cls, key: str, message: str) -> Problem:
+        problem = super().__new__(cls, message)
+        problem.key = key
+        return problem
 
 
 def _parecido(
@@ -124,28 +152,36 @@ def check_catalog(
     entrada). ``extra_keys`` são campos próprios do coletor que não devem ser
     tomados por engano.
     """
-    problemas: dict[str, str] = {}  # mensagem -> primeiro id
+    problemas: dict[str, tuple[str, str]] = {}  # mensagem -> (chave, 1.º id)
     for entrada in entries:
         eid = str(entrada.get("id", "?"))
         for campo in _OBRIGATORIOS:
             if not entrada.get(campo):
-                problemas.setdefault(f"entrada sem o campo obrigatório {campo!r}", eid)
+                problemas.setdefault(
+                    f"entrada sem o campo obrigatório {campo!r}",
+                    (f"catalogo.{campo}", eid),
+                )
         for campo, valor in entrada.items():
             tipos = _TIPOS.get(campo)
             if tipos and valor is not None:
                 inteiro_falso = tipos == (int,) and isinstance(valor, bool)
                 if inteiro_falso or not isinstance(valor, tipos):
                     problemas.setdefault(
-                        f"campo {campo!r} com tipo {type(valor).__name__}", eid
+                        f"campo {campo!r} com tipo {type(valor).__name__}",
+                        (f"catalogo.{campo}", eid),
                     )
             if campo in extra_keys:
                 continue
             certo = _parecido(campo, _CAMPOS, _CAMPOS_SINONIMOS)
             if certo and certo not in entrada:
                 problemas.setdefault(
-                    f"campo {campo!r} não é lido pelo host; seria {certo!r}?", eid
+                    f"campo {campo!r} não é lido pelo host; seria {certo!r}?",
+                    (f"catalogo.{campo}", eid),
                 )
-    return [f"{mensagem} (ex.: {eid})" for mensagem, eid in problemas.items()]
+    return [
+        Problem(chave, f"{mensagem} (ex.: {eid})")
+        for mensagem, (chave, eid) in problemas.items()
+    ]
 
 
 def _assinatura(func: Callable[..., Any]) -> inspect.Signature | None:
@@ -167,33 +203,66 @@ def _nomes_errados(
         certo = _parecido(nome, conhecidos, sinonimos)
         if certo and certo not in presentes:
             problemas.append(
-                f"{onde}: o host não passa {nome!r}; o nome seria {certo!r}?"
+                Problem(
+                    f"{onde}.{nome}",
+                    f"{onde}: o host não passa {nome!r}; o nome seria {certo!r}?",
+                )
             )
     return problemas
 
 
 def _chamada(
-    onde: str, func: Callable[..., Any], posicionais: int, nomeados: Iterable[str]
+    onde: str,
+    func: Callable[..., Any],
+    posicionais: int,
+    sempre: Iterable[str] = (),
+    as_vezes: Iterable[str] = (),
 ) -> list[str]:
     """``func`` aceita a chamada que o host faz?"""
     assinatura = _assinatura(func)
     if assinatura is None:
         return []
     problemas = []
-    for extra in [(), *((nome,) for nome in nomeados)]:
+    fixos = dict.fromkeys(sempre)
+    for extra in [(), *((nome,) for nome in as_vezes)]:
         try:
-            assinatura.bind(*[None] * posicionais, **dict.fromkeys(extra))
+            assinatura.bind(*[None] * posicionais, **fixos, **dict.fromkeys(extra))
         except TypeError as exc:
             detalhe = f" com {extra[0]}=" if extra else ""
-            problemas.append(f"{onde}: não aceita a chamada do host{detalhe}: {exc}")
+            mensagem = f"{onde}: não aceita a chamada do host{detalhe}: {exc}"
+            problemas.append(Problem(onde, mensagem))
             if not extra:
                 break
     return problemas
 
 
+def _nomes_quase_certos(app: FetcherApp) -> list[str]:
+    """Métodos do coletor com nome quase igual ao de um gancho (nunca chamados)."""
+    proprios: set[str] = set()
+    for classe in type(app).__mro__:
+        if classe is FetcherApp:
+            break
+        proprios.update(n for n, v in vars(classe).items() if _e_funcao(v))
+    proprios.update(n for n, v in vars(app).items() if callable(v))
+    ganchos = sorted({*_GANCHOS, *_ATRIBUTOS})
+    problemas = []
+    for nome in sorted(proprios):
+        if nome.startswith("__") or nome in ganchos or hasattr(FetcherApp, nome):
+            continue
+        achado = difflib.get_close_matches(nome, ganchos, 1, _SEMELHANCA_GANCHO)
+        if achado:
+            mensagem = f"{nome!r}: o host não chama esse nome; seria {achado[0]!r}?"
+            problemas.append(Problem(nome, mensagem))
+    return problemas
+
+
+def _e_funcao(valor: object) -> bool:
+    return inspect.isfunction(valor) or isinstance(valor, staticmethod | classmethod)
+
+
 def check_converter(func: Callable[..., Any]) -> list[str]:
     """Problemas da assinatura de um conversor (lista vazia: nenhum)."""
-    problemas = _chamada("conversor", func, 2, ())
+    problemas = _chamada("conversor", func, 2)
     assinatura = _assinatura(func)
     if assinatura is None:
         return problemas
@@ -211,18 +280,19 @@ def check_collector(app: FetcherApp) -> list[str]:
     com nome parecido com um dos que o host só passa a quem os declara. Não
     acessa a rede.
     """
-    problemas: list[str] = []
-    for nome, (posicionais, nomeados) in _GANCHOS.items():
+    problemas = _nomes_quase_certos(app)
+    for nome, (posicionais, sempre, as_vezes) in _GANCHOS.items():
         gancho = getattr(app, nome)
         if getattr(gancho, "__func__", gancho) is getattr(FetcherApp, nome):
             continue
-        problemas += _chamada(nome, gancho, posicionais, nomeados)
+        problemas += _chamada(nome, gancho, posicionais, sempre, as_vezes)
         assinatura = _assinatura(gancho)
         if nome == "_download_file" and assinatura is not None:
             problemas += _nomes_errados(
                 nome, assinatura.parameters, _ARQUIVO, _ARQUIVO_SINONIMOS
             )
-    problemas += _chamada("path_builder", app.path_builder, 3, ())
+    problemas += _chamada("list_datasets", app.list_datasets, 1)
+    problemas += _chamada("path_builder", app.path_builder, 3)
 
     comandos = {
         comando.name or comando.callback.__name__.replace("_", "-")
@@ -233,7 +303,8 @@ def check_collector(app: FetcherApp) -> list[str]:
     if sync is not None:
         parametros = [p.name for p in sync.params if p.name]
         if "output" not in parametros:
-            problemas.append("sync: sem o parâmetro 'output', o pipeline recusa rodar")
+            mensagem = "sync: sem o parâmetro 'output', o pipeline recusa rodar"
+            problemas.append(Problem("sync.output", mensagem))
         problemas += _nomes_errados("sync", parametros, _SYNC, _SYNC_SINONIMOS)
     return problemas
 
@@ -252,6 +323,9 @@ class ProtocolTests:
     converter_attr: ClassVar[str | None] = "convert"
     #: Campos próprios da entrada que parecem campos do host, mas não são.
     extra_keys: ClassVar[Collection[str]] = ()
+    #: Desvios conhecidos: ``{chave do problema: motivo}``. Só esses deixam de
+    #: reprovar; um que não existe mais, ou sem motivo, reprova.
+    known_deviations: ClassVar[Mapping[str, str]] = {}
 
     def entries(self) -> Iterable[Mapping[str, Any]]:
         """Entradas de catálogo a conferir (sem rede). Nenhuma por padrão."""
@@ -260,16 +334,41 @@ class ProtocolTests:
     def _plugin(self) -> Any:
         return importlib.import_module(f"{self.package}.plugin")
 
+    def _ganchos(self) -> list[str]:
+        return check_collector(getattr(self._plugin(), self.fetcher_attr))
+
+    def _conversor(self) -> list[str]:
+        if self.converter_attr is None:
+            return []
+        return check_converter(getattr(self._plugin(), self.converter_attr))
+
+    def _catalogo(self) -> list[str]:
+        return check_catalog(self.entries(), extra_keys=self.extra_keys)
+
+    def _reprova(self, problemas: list[str]) -> None:
+        novos = [
+            f"{p} [chave: {p.key}]"
+            for p in problemas
+            if isinstance(p, Problem) and p.key not in self.known_deviations
+        ]
+        assert not novos, "\n".join(novos)
+
     def test_protocolo_ganchos(self) -> None:
-        problemas = check_collector(getattr(self._plugin(), self.fetcher_attr))
-        assert not problemas, "\n".join(problemas)
+        self._reprova(self._ganchos())
 
     def test_protocolo_conversor(self) -> None:
-        if self.converter_attr is None:
-            return
-        problemas = check_converter(getattr(self._plugin(), self.converter_attr))
-        assert not problemas, "\n".join(problemas)
+        self._reprova(self._conversor())
 
     def test_protocolo_catalogo(self) -> None:
-        problemas = check_catalog(self.entries(), extra_keys=self.extra_keys)
-        assert not problemas, "\n".join(problemas)
+        self._reprova(self._catalogo())
+
+    def test_protocolo_desvios(self) -> None:
+        sem_motivo = [k for k, v in self.known_deviations.items() if not v.strip()]
+        assert not sem_motivo, f"desvio declarado sem motivo: {sem_motivo}"
+        achados = {
+            p.key
+            for p in [*self._ganchos(), *self._conversor(), *self._catalogo()]
+            if isinstance(p, Problem)
+        }
+        sobra = sorted(set(self.known_deviations) - achados)
+        assert not sobra, f"desvio declarado que não existe mais: {sobra}"

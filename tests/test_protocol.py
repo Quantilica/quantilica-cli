@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 from typing import get_type_hints
 
@@ -10,7 +12,12 @@ from quantilica.core.catalog import DatasetEntry
 
 from quantilica.cli.protocol import CatalogEntry
 from quantilica.cli.sdk import FetcherApp
-from quantilica.cli.testing import check_catalog, check_collector, check_converter
+from quantilica.cli.testing import (
+    ProtocolTests,
+    check_catalog,
+    check_collector,
+    check_converter,
+)
 
 
 def _app(classe: type[FetcherApp] = FetcherApp, **kwargs) -> FetcherApp:
@@ -113,3 +120,101 @@ def test_sync_proprio_com_nome_errado() -> None:
     app.command_pipeline(lambda entrada, lake: None)
     [problema] = check_collector(app)
     assert "'workers'" in problema
+
+
+@pytest.mark.parametrize(
+    ("nome", "certo"),
+    [
+        ("donwload_entry", "download_entry"),
+        ("download_skip_reasons", "download_skip_reason"),
+        ("_download_files", "_download_file"),
+    ],
+)
+def test_gancho_com_nome_quase_certo(nome: str, certo: str) -> None:
+    classe = type("Quase", (FetcherApp,), {nome: lambda self, *a, **k: None})
+    [problema] = check_collector(_app(classe))
+    assert repr(nome) in problema and repr(certo) in problema
+
+
+def test_gancho_com_nome_quase_certo_na_instancia() -> None:
+    app = _app()
+    app.check_entrys = lambda entry, output_dir: None  # type: ignore[attr-defined]
+    [problema] = check_collector(app)
+    assert "'check_entry'" in problema
+
+
+def test_nomes_proprios_do_coletor_passam() -> None:
+    class Proprio(FetcherApp):
+        url_de_entrada = "x"
+
+        def listar_grupo(self, grupo): ...
+        def _baixar_com_tamanho(self, url): ...
+        def _check_odata(self, entry): ...
+
+    assert check_collector(_app(Proprio)) == []
+
+
+def test_list_datasets_sem_o_argumento_do_grupo() -> None:
+    app = _app()
+    app.list_datasets = lambda: []  # type: ignore[assignment]
+    [problema] = check_collector(app)
+    assert "list_datasets" in problema
+
+
+@pytest.mark.parametrize("nome", ["_run_sync", "_safe_head_date", "_entry_output"])
+def test_gancho_privado_com_assinatura_incompativel(nome: str) -> None:
+    classe = type("Torto", (FetcherApp,), {nome: lambda self: None})
+    problemas = check_collector(_app(classe))
+    assert problemas and all(p.startswith(f"{nome}:") for p in problemas)
+
+
+def test_gancho_privado_com_assinatura_certa() -> None:
+    class Certo(FetcherApp):
+        def _run_sync(self, recorder, **kwargs): ...
+        def _safe_head_date(self, url): ...
+        def _entry_output(self, output_dir, entry, url, last_modified): ...
+
+    assert check_collector(_app(Certo)) == []
+
+
+def _protocolo(monkeypatch, desvios: dict[str, str]) -> ProtocolTests:
+    app = _app(build_default_commands=False)
+
+    @app.app.command("sync")
+    def sync(output: Path | None = None, threads: int = 4) -> None: ...
+
+    app.command_pipeline(lambda entrada, lake: None)
+    plugin = types.ModuleType("fake_fetcher.plugin")
+    plugin.fetcher = app  # type: ignore[attr-defined]
+    plugin.convert = lambda entrada, lake: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fake_fetcher", types.ModuleType("fake_fetcher"))
+    monkeypatch.setitem(sys.modules, "fake_fetcher.plugin", plugin)
+
+    class Kit(ProtocolTests):
+        package = "fake_fetcher"
+        known_deviations = desvios
+
+    return Kit()
+
+
+def test_desvio_declarado_passa_e_o_resto_continua(monkeypatch) -> None:
+    kit = _protocolo(monkeypatch, {})
+    with pytest.raises(AssertionError, match=r"sync\.threads"):
+        kit.test_protocolo_ganchos()
+
+    kit = _protocolo(monkeypatch, {"sync.threads": "o sync próprio usa --threads"})
+    kit.test_protocolo_ganchos()
+    kit.test_protocolo_conversor()
+    kit.test_protocolo_desvios()
+
+
+@pytest.mark.parametrize(
+    "desvios",
+    [
+        {"sync.threads": "motivo", "sync.jobs": "já corrigido"},
+        {"sync.threads": "  "},
+    ],
+)
+def test_desvio_sobrando_ou_sem_motivo_acusa(monkeypatch, desvios) -> None:
+    with pytest.raises(AssertionError):
+        _protocolo(monkeypatch, desvios).test_protocolo_desvios()
