@@ -1221,6 +1221,23 @@ def _split_valores(itens: list[str] | None) -> list[str]:
     return [p.strip() for item in (itens or []) for p in item.split(",") if p.strip()]
 
 
+def _split_particoes(itens: list[str] | None) -> list[str]:
+    """Um ``chave=valores`` por item: ``ano=2006,mes=06`` são dois filtros e, em
+    ``ano=1999,2008``, o pedaço sem ``=`` é outro valor da chave anterior."""
+    saida: list[str] = []
+    for item in itens or []:
+        do_item: list[str] = []
+        for pedaco in (p.strip() for p in item.split(",")):
+            if not pedaco:
+                continue
+            if "=" in pedaco or not do_item:
+                do_item.append(pedaco)
+            else:
+                do_item[-1] += f",{pedaco}"
+        saida += do_item
+    return saida
+
+
 def _formato_da_saida(
     saida: Path | None, formato: FormatoSaida | None
 ) -> FormatoSaida | None:
@@ -1384,7 +1401,7 @@ def rotular(
     if saida is not None and _dentro_de(saida, raiz):
         raise _fail("--saida não pode ficar dentro do lake: o comando só lê o lake.")
     fmt = _formato_da_saida(saida, formato)
-    particoes = _split_valores(particao)
+    particoes = _split_particoes(particao)
     if saida is not None and limite is None and not particoes and not tudo:
         raise _fail(
             "sem --particao nem --limite, --saida materializaria o dataset inteiro: "
